@@ -35,7 +35,7 @@ sbot request --request-id <id> --text "<人的原话>" --scope "<范围>" --acce
 
 接管：`sbot takeover --snapshot <file>`。文件要符合 `examples/takeover.json`。
 
-回调：`POST /v1/callbacks/bac`。`source` 是 `bot-as-collie`，`version` 是整数 1。去重键是 `event_id`。bac 二进制还没实现，不要据此切现网。
+回调：`POST /v1/callbacks/bac`。`source` 是 `bot-as-collie`，`version` 是整数 1。去重键是 `event_id`。Featherfan 启动器使用随附的 BAC。用工单的持久回执核对具体执行结果。
 
 证据：你或人跑过检查之后，
 
@@ -57,4 +57,4 @@ sbot preference revert --version 1
 
 ## 你该怎么说
 
-短。说明现在是 dry-run、模拟，还是在等尚未实现的 bac。若派工是 `kind_unsupported` 且 `kind_support` 为 `rejected`，告诉人：v1 不 launch pi 或 antigravity，也不会改写成 codex。已有 codex 或 grok 窗格可以走 `bac handover`。
+说明本次使用 dry-run、模拟还是真实窗格，给出与当前工单对应的证据。传统 BAC v1 的 launch 支持 Codex 和 Grok。对于 `kind_unsupported`，按返回的种类限制向用户说明。使用现有 Pi 窗格可通过串门与张罗的 order 入口。

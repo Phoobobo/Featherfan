@@ -34,7 +34,7 @@ curl -s -X POST http://127.0.0.1:47231/v1/inbox/msg_example/ack
 
 ## bac 回调
 
-回调 URL 是 `http://127.0.0.1:47231/v1/callbacks/bac`。`source` 必须是 `bot-as-collie`，`version` 必须是整数 `1`。去重键是 `event_id`。同一逻辑事件的 owner 与 fallback 共用这个 id。回调里不能有终端正文、模型或额度。owner 是受信 CLI 选择器，不是独立认证。bac 二进制还没实现，现网不要先切这个 URL。
+回调 URL 是 `http://127.0.0.1:47231/v1/callbacks/bac`。`source` 必须是 `bot-as-collie`，`version` 必须是整数 `1`。去重键是 `event_id`。同一逻辑事件的 owner 与 fallback 共用这个 id。回调里不能有终端正文、模型或额度。owner 是受信 CLI 选择器，不是独立认证。Featherfan 启动器选用仓库随附的 BAC。为本地回环验收配置独立接收端，随后按 task、pane、owner 和 assignment 核对持久回执。
 
 ## 新请求
 

@@ -15,7 +15,7 @@
 | `src/app/effects.ts` | `src/store.ts` 的 `effect` 表 + `Runtime.step` | 非幂等效果先记 `running` 再调用。重启时仍是 `running` 的，改成 `unknown`，不重发。 |
 | `src/app/store.ts` SQLite | `src/store.ts`，`node:sqlite` | 单进程锁文件。没有 dsh 的 schema 11 迁移。 |
 | `src/policy.ts` 版本化策略 | `src/preferences/` | 偏好版本可确认、可撤回。未知额度是观察，不是编出来的余额。 |
-| `src/executor/dsh.ts` | `src/bac/fake.ts`、`src/bac/real.ts` | 执行器是 bac 子命令接触的窗格，不是 DSH worker session。bac 二进制尚未实现。 |
+| `src/executor/dsh.ts` | `src/bac/fake.ts`、`src/bac/real.ts` | 执行器是 bac 子命令接触的窗格，不是 DSH worker session。Featherfan 启动器会选择仓库随附的 BAC。 |
 | `src/sources/github.ts`、`feishu.ts` | 没有 | 唯一用户来源是 Grok Bot 的 CLI/API。gbb 回调是执行器事实，不是第二个用户入口。 |
 | `src/client/` 面板 | 没有 | 不另做给人看的聊天或控制台。 |
 | `src/core/stage.ts` | 工单 `phase` 加派工 `status` | 阶段表被压成：未激活、待发、dry-run、运行、已声称、已验收、受阻、未知、跳过、取消。 |
