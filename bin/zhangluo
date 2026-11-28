@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+module="$root/modules/zhangluo"
+if [ ! -f "$module/dist/cli.js" ]; then
+  echo "Build Zhangluo first: cd modules/zhangluo && npm ci --ignore-scripts && npm run build" >&2
+  exit 2
+fi
+: "${FEATHERFAN_CHUANMEN_BIN:=$root/bin/chuanmen}"
+: "${SUPERBOT_BAC_BIN:=$root/modules/chuanmen/src/chuanmen/bac/bin/bac}"
+: "${SUPERBOT_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/featherfan/zhangluo}"
+: "${BAC_STATE_DIR:=$SUPERBOT_STATE/bac/state}"
+: "${BAC_DATA_DIR:=$SUPERBOT_STATE/bac/data}"
+: "${BAC_CONFIG:=$SUPERBOT_STATE/bac/config.toml}"
+: "${BAC_ISOLATED_SCOPE:=featherfan}"
+export FEATHERFAN_CHUANMEN_BIN SUPERBOT_BAC_BIN SUPERBOT_STATE BAC_STATE_DIR BAC_DATA_DIR BAC_CONFIG BAC_ISOLATED_SCOPE
+exec "${FEATHERFAN_NODE:-node}" "$module/dist/cli.js" "$@"

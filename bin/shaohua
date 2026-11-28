@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -x "$root/.venv/bin/python" ]; then python="$root/.venv/bin/python"; else python=python3; fi
+PYTHONPATH="$root/modules/shaohua/src${PYTHONPATH:+:$PYTHONPATH}" exec "${FEATHERFAN_PYTHON:-$python}" -c 'from dots_bridge.cli import shaohua_main; raise SystemExit(shaohua_main())' "$@"

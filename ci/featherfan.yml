@@ -1,0 +1,26 @@
+name: Featherfan checks
+on:
+  push:
+    branches: [trunk, 'feat/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the Python packages and test dependencies
+        run: python -m pip install . ./modules/chuanmen './modules/shaohua[dev]'
+      - name: Install Zhangluo build dependencies
+        working-directory: modules/zhangluo
+        run: npm ci --ignore-scripts
+      - name: Check all three modules and their integration
+        run: sh ci/check.sh

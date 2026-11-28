@@ -1,0 +1,5 @@
+Phoobobo/grokbot-bridge-herdr 10e1d2b7ce2d7bee71286b0a1d0672db4a551202
+archive sha256 36d70b540387a2cc7e23795d503a882407c1f825a6a9085d4544a894b3f0a180
+The commit was not on the remote when read; the archive is the source.
+commands.json is unchanged from ae859908ed07684997c786d1744e5f724f087259.
+This repository does not implement the bac binary and does not run its tests.
