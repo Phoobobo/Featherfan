@@ -44,7 +44,8 @@ const [command, target, ...args] = process.argv.slice(2)
 const { backend, pane_id } = JSON.parse(fs.readFileSync(${JSON.stringify(destinationsFile)}, 'utf8'))[target]
 const response = { ok: true, target, backend, pane_id }
 function refuse(code) {
-  fs.writeSync(1, JSON.stringify({ ...response, ok: false, error: { code } }))
+  const address = ['unknown_target', 'invalid_config'].includes(code) ? { backend: null, pane_id: null } : { backend, pane_id }
+  fs.writeSync(1, JSON.stringify({ target, ...address, ok: false, error: { code } }))
   process.exit(1)
 }
 if (command !== 'status' || args.length) {
@@ -275,19 +276,19 @@ describe('Zhangluo orders', () => {
     }
   })
 
-  it('releases the assignment after a definitive Chuanmen foreground or self-target refusal', async () => {
+  it('restores the approved plan after a definitive Chuanmen prewrite refusal', async () => {
     const dir = tempDir()
     const fixture = fixtureTransport(dir)
     const runtime = new Runtime({ dir, adapter: 'fake', allowLive: true, orders: { targets: ['alpha'], bin: fixture.bin } })
     try {
       runtime.orders.create('operator', { id: 'local', target: 'alpha', brief: 'Check the fixture' })
       runtime.orders.plan('operator', 'local', { revision: 0, plan: 'Read the fixture' })
-      for (const code of ['agent_mismatch', 'self_target']) {
+      for (const code of ['unknown_target', 'invalid_config', 'target_unavailable', 'agent_mismatch', 'self_target']) {
         fixture.refuseSend(code)
         await expect(runtime.orders.dispatch('operator', 'local', { revision: 1 }, 'execute'))
           .rejects.toMatchObject({ code })
         const order = runtime.orders.get('operator', 'local')
-        expect(order.state).toBe('planned')
+        expect(order).toMatchObject({ state: 'planned', revision: 1, plan: 'Read the fixture' })
         expect(order.assignment).toBeUndefined()
         expect(order.history.at(-1)?.event).toBe('dispatch_refused')
       }
@@ -296,6 +297,26 @@ describe('Zhangluo orders', () => {
       expect(await runtime.orders.dispatch('operator', 'local', { revision: 1 }, 'execute'))
         .toMatchObject({ state: 'dispatched' })
       expect(fixture.sent()).toHaveLength(1)
+    } finally {
+      runtime.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['backend_timeout', 'submission_unconfirmed'])('keeps the claim when Chuanmen reports %s', async (code) => {
+    const dir = tempDir()
+    const fixture = fixtureTransport(dir)
+    const runtime = new Runtime({ dir, adapter: 'fake', allowLive: true, orders: { targets: ['alpha'], bin: fixture.bin } })
+    try {
+      runtime.orders.create('operator', { id: 'uncertain', target: 'alpha', brief: 'Check the fixture' })
+      runtime.orders.plan('operator', 'uncertain', { revision: 0, plan: 'Read the fixture' })
+      fixture.refuseSend(code)
+      const order = await runtime.orders.dispatch('operator', 'uncertain', { revision: 1 }, 'execute')
+      expect(order).toMatchObject({ state: 'dispatch_unknown', assignment: { target: 'alpha', revision: 1 } })
+      fixture.refuseSend('')
+      expect(await runtime.orders.dispatch('operator', 'uncertain', { revision: 1 }, 'execute'))
+        .toMatchObject({ state: 'dispatch_unknown', assignment: { id: order.assignment?.id } })
+      expect(fixture.sent()).toHaveLength(0)
     } finally {
       runtime.close()
       fs.rmSync(dir, { recursive: true, force: true })

@@ -4,7 +4,11 @@ import { UserError } from '../core/errors.js'
 
 const backendNames = ['rex', 'hc', 'herdr'] as const
 const processStates = ['idle', 'done', 'working', 'blocked', 'error', 'unknown'] as const
+// These codes cannot escape a write attempt. Generic backend errors can.
 const prewriteRefusals = new Map([
+  ['invalid_config', 'Chuanmen could not load a valid pane configuration'],
+  ['unknown_target', 'The requested alias is missing from the Chuanmen pane configuration'],
+  ['target_unavailable', 'Chuanmen could not confirm the requested live pane'],
   ['target_not_ready', 'The configured worker is unavailable to receive a prompt'],
   ['target_changed', 'The target no longer resolves to the assigned pane'],
   ['unsafe_prompt', 'Chuanmen refused the prompt before sending it'],
