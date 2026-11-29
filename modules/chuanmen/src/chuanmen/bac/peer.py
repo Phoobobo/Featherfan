@@ -36,6 +36,7 @@ DIALOG = re.compile(
     r"\b(?:up/down to navigate|enter to select|select a model)\b",
     re.IGNORECASE | re.MULTILINE,
 )
+WRAPPED_DIALOG = re.compile(DIALOG.pattern.replace(" ", r"\s+"), DIALOG.flags)
 CODEX_EMPTY_COMPOSERS = {"", "Ask Codex to do anything", "Ask a follow-up question"}
 CODEX_CONTEXT = (
     r"(?:Context [0-9]{1,3}% used|[0-9]{1,3}% (?:context )?left)"
@@ -191,9 +192,81 @@ def matches_process(process: object, agent: str, *, reported: bool = False) -> b
     return reported and bool(names & {"node", "bun", "deno", "python", "python3"})
 
 
-def dialog_visible(screen: str) -> bool:
-    recent = [line for line in screen.split("\n") if line.strip()][-16:]
-    return bool(DIALOG.search("\n".join(recent)))
+def echo_end(lines: list[str], prompt: str) -> int | None:
+    """Count the leading rows of an exact prompt, allowing terminal wrapping."""
+    remaining = prompt.strip()
+    for index, line in enumerate(lines):
+        row = line.strip()
+        if not row or not remaining.startswith(row):
+            return None
+        remaining = remaining[len(row) :].lstrip()
+        if not remaining:
+            return index + 1
+    return None
+
+
+def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
+    # Exclude only a complete echo in a recognized editor. Leave other occurrences,
+    # including dialog text elsewhere on the same screen, available to the guard.
+    if agent == "codex":
+        for start in reversed(range(len(lines))):
+            if not lines[start].startswith("›"):
+                continue
+            first = lines[start][1:]
+            count = echo_end([first, *lines[start + 1 :]], prompt)
+            if count is not None:
+                end = start + count
+                footer = [line.strip() for line in lines[end:] if line.strip()]
+                if (
+                    footer
+                    and all(
+                        CODEX_FOOTER.fullmatch(line)
+                        or CODEX_MODEL_FOOTER.fullmatch(line)
+                        for line in footer
+                    )
+                    and all(line.startswith("  ") for line in lines[start + 1 : end])
+                ):
+                    return range(start, end)
+            break
+    elif agent == "pi":
+        # Pi ends its editor with a rule followed by the working directory and usage.
+        end = len(lines) - 3
+        if (
+            end >= 2
+            and PI_BORDER.fullmatch(lines[end].strip())
+            and lines[-2].strip().startswith(("/", "~", "…"))
+            and PI_USAGE.search(lines[-1])
+        ):
+            for border in reversed(range(end)):
+                if PI_BORDER.fullmatch(lines[border].strip()):
+                    start = border + 1
+                    if echo_end(lines[start:end], prompt) == end - start:
+                        return range(start, end)
+                    break
+    return range(0)
+
+
+def dialog_visible(
+    screen: str, *, agent: str = "", typed_prompt: str | None = None
+) -> bool:
+    lines = screen.rstrip().split("\n")
+    echo = (
+        composer_echo(lines, agent, typed_prompt)
+        if typed_prompt is not None
+        else range(0)
+    )
+    recent = [
+        index for index, line in enumerate(lines) if line.strip() and index not in echo
+    ][-16:]
+    if not recent:
+        return False
+    # Keep a boundary so text on opposite sides of the echo cannot form a match.
+    visible = "\n".join(
+        "\0" if index in echo else lines[index]
+        for index in range(recent[0], len(lines))
+    )
+    pattern = WRAPPED_DIALOG if typed_prompt is not None else DIALOG
+    return bool(pattern.search(visible))
 
 
 def screen_status(screen: str, agent: str) -> str:

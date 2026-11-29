@@ -33,6 +33,31 @@ if mode == "shell":
     process = {"pid": 14, "name": "zsh"}
 
 def capture():
+    writes = Path(os.environ["STUB_WRITES"])
+    if mode.startswith("after_") and writes.exists():
+        prompt = json.loads(writes.read_text().splitlines()[0])[2]
+        if mode in {"after_wrapped_echo", "after_wrapped_dialog"}:
+            first, rest = prompt.split(" select", 1)
+            prompt = first + "\n  select" + rest
+        if mode == "after_hard_wrapped_echo":
+            prompt = prompt.replace("select", "sel\n  ect", 1)
+        if mode == "after_inline_dialog":
+            prompt += "    Enter to select"
+        if agent == "pi":
+            editor = "─" * 80 + "\n" + prompt + "\n" + "─" * 80 + "\n/tmp/peer\n0.0%/128k (auto)"
+        else:
+            editor = "› " + prompt + "\n  ? for shortcuts"
+        if mode == "after_dialog_and_echo":
+            return "Select a model\n  1. Default\n" + editor
+        if mode == "after_wrapped_dialog":
+            return "Enter\n  to select\n" + editor
+        if mode == "after_permission_dialog":
+            return "Allow this command?\n  1. Allow once\n" + editor
+        if mode == "after_replaced_editor":
+            return "› Select a model\n  1. Default\n  2. Advanced"
+        if mode == "after_no_footer":
+            return "› Select a model"
+        return editor
     if mode == "dialog":
         return "Folder access\nTrust this folder?\n› 1. Trust and continue\nenter continue\n"
     if mode == "empty_codex":
@@ -228,6 +253,42 @@ class ChuanmenTest(unittest.TestCase):
             self.sent(),
             [["herdr", pane, "Please report results."], ["herdr", pane, "enter"]],
         )
+
+    def test_select_model_language_in_a_prompt_is_submitted(self) -> None:
+        prompt = "Explain how to select a model"
+        for backend, key in (("rex", "\r"), ("herdr", "enter")):
+            for agent in ("codex", "pi"):
+                for mode, typed in (
+                    ("after_echo", prompt),
+                    ("after_wrapped_echo", prompt),
+                    ("after_hard_wrapped_echo", prompt + " and when to opt out"),
+                ):
+                    with self.subTest(backend=backend, agent=agent, mode=mode):
+                        self.writes.unlink(missing_ok=True)
+                        pane = self.target(backend, agent)
+                        self.env["STUB_MODE"] = mode
+                        self.call("send", "writer", typed)
+                        self.assertEqual(
+                            self.sent(), [[backend, pane, typed], [backend, pane, key]]
+                        )
+
+    def test_a_dialog_appearing_after_typing_is_never_submitted(self) -> None:
+        for backend in ("rex", "herdr"):
+            for mode, prompt in (
+                ("after_dialog_and_echo", "Explain how to select a model"),
+                ("after_wrapped_dialog", "Explain how to select a model"),
+                ("after_inline_dialog", "Explain how to select a model"),
+                ("after_permission_dialog", "Explain how to select a model"),
+                ("after_replaced_editor", "Select a model"),
+                ("after_no_footer", "Select a model"),
+            ):
+                with self.subTest(backend=backend, mode=mode):
+                    self.writes.unlink(missing_ok=True)
+                    pane = self.target(backend)
+                    self.env["STUB_MODE"] = mode
+                    result = self.call("send", "writer", prompt, code=1)
+                    self.assertEqual(result["error"]["code"], "submission_unconfirmed")
+                    self.assertEqual(self.sent(), [[backend, pane, prompt]])
 
     def test_rejects_controls_dialogs_busy_and_shell_without_typing(self) -> None:
         self.target("rex")

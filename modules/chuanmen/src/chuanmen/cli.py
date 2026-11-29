@@ -254,7 +254,7 @@ def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict
             next_foreground["pid"] != foreground["pid"]
             or next_state in {"working", "blocked", "error"}
             or (reported and next_state not in {"idle", "done"})
-            or dialog_visible(rex_capture(target))
+            or dialog_visible(rex_capture(target), agent=target.agent, typed_prompt=text)
             or not rex_raw_input(target)
         ):
             raise PeerError(
@@ -341,7 +341,7 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
         if (
             next_pid != pid
             or next_state in {"working", "blocked", "error"}
-            or dialog_visible(after_typing)
+            or dialog_visible(after_typing, agent=target.agent, typed_prompt=text)
         ):
             raise PeerError(
                 "submission_unconfirmed",
