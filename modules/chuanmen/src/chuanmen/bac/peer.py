@@ -88,12 +88,23 @@ GROK_PERMISSION = wrapped_pattern(
     r"(?:(?:[0-9]+[.)]?|[>›❯]) (?:\([○◉●•]\) )?)?"
     r"(?:no, reject(?: \(type to add feedback\))?|reject once)$"
 )
+# A clipped permission panel can show just its affirmative option.
+GROK_MARKED_PERMISSION = wrapped_pattern(
+    r"^(?:[0-9]+[.)]?|[>›❯○◉●]) (?:\([○◉●•]\) )?"
+    r"(?:allow once|always allow|allow always|approve once|always approve|yes, proceed)$"
+)
 GROK_PRIVACY = wrapped_pattern(r"^help improve grok(?: \[opt out\] \[opt in\])?$")
 GROK_DIALOG_CONTROLS = wrapped_pattern(
     r"^(?:up/down to navigate(?: ·| \|)? enter to select|"
     r"enter:[ \t]*(?:submit|confirm|continue|select|accept))$"
 )
-GROK_DIALOGS = (GROK_PICKER, GROK_PERMISSION, GROK_PRIVACY, GROK_DIALOG_CONTROLS)
+GROK_DIALOGS = (
+    GROK_PICKER,
+    GROK_PERMISSION,
+    GROK_MARKED_PERMISSION,
+    GROK_PRIVACY,
+    GROK_DIALOG_CONTROLS,
+)
 PI_USAGE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+")
 PI_BORDER = re.compile(r"─+")
 PI_BUSY = re.compile(

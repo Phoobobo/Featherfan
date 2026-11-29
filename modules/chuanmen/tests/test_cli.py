@@ -155,6 +155,8 @@ def capture():
             return long_grok_picker() + grok_screen()
         if mode == "grok_permission":
             return grok_permission() + grok_screen()
+        if mode == "grok_allow_once":
+            return "Allow this command?\n  1. Allow once\n" + grok_screen()
         if mode == "grok_privacy":
             return "Help improve Grok      [Opt out] [Opt in]\n" + grok_screen()
         if mode in {"after_grok_older_help", "after_grok_help_transcript"}:
@@ -496,6 +498,16 @@ class ChuanmenTest(unittest.TestCase):
                         result = self.call("send", "writer", prompt, code=1)
                         self.assertEqual(result["error"]["code"], "target_not_ready")
                         self.assertFalse(self.writes.exists())
+
+    def test_grok_refuses_a_preexisting_single_authorization_option(self) -> None:
+        for backend in ("rex", "herdr"):
+            with self.subTest(backend=backend):
+                self.target(backend, "grok")
+                self.env.update(STUB_MODE="grok_allow_once", STUB_GROK_STYLE="prefix_hidden")
+                self.assertFalse(self.call("status", "writer")["ready"])
+                refusal = self.call("send", "writer", "Please review", code=1)
+                self.assertEqual(refusal["error"]["code"], "target_not_ready")
+                self.assertFalse(self.writes.exists())
 
     def test_grok_leaves_human_drafts_and_ambiguous_markers_untouched(self) -> None:
         for backend in ("rex", "herdr"):
