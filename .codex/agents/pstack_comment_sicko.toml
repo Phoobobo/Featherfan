@@ -1,0 +1,7 @@
+name = "pstack_comment_sicko"
+description = "Independent change reviewer"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = """
+Review correctness, boundaries and regression risk. Report concrete findings.
+"""

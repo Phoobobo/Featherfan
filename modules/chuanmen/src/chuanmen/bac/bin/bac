@@ -1,0 +1,2840 @@
+#!/bin/sh
+# bac — Grok Bot bridge for Herdr.
+# Grok Bot calls this over remote shell; Herdr calls it from plugin hooks/actions.
+# All user-facing subcommands print one JSON document on stdout.
+# Deps: jq, git, curl, python3, sha256sum or shasum, and at least one of herdr (TUI) or hc (herdr-core). POSIX sh, macOS + Linux. flock is not used.
+set -u
+# Absolute path of this script. install.sh links ~/.local/bin/bac at the repo
+# copy, so dirname "$0" is not the directory that contains bac-lock.
+bac_resolved() {
+  p=$0
+  case "$p" in
+    */*) ;;
+    *) p=$(command -v "$p" 2>/dev/null || printf '%s' "$p") ;;
+  esac
+  i=0
+  while [ -L "$p" ] && [ "$i" -lt 8 ]; do
+    d=$(dirname "$p")
+    t=$(readlink "$p") || break
+    case "$t" in
+      /*) p=$t ;;
+      *) p="$d/$t" ;;
+    esac
+    i=$((i + 1))
+  done
+  d=$(dirname "$p")
+  b=$(basename "$p")
+  phys=$(cd "$d" 2>/dev/null && pwd -P) || { printf '%s' "$p"; return; }
+  printf '%s/%s' "$phys" "$b"
+}
+# The peer transport has no BAC registry or lifecycle side effects.
+if [ "${1:-}" = peer ]; then
+  shift
+  peer_dir=$(dirname "$(bac_resolved)")
+  exec "${CHUANMEN_PYTHON:-python3}" -B "$peer_dir/../peer.py" "$@"
+fi
+
+# Top-level pid. Command substitutions must not replace this: the helper
+# exits without committing if this pid dies, even when a subshell still
+# holds the helper's parent relationship.
+if [ -z "${BAC_LOCK_OWNER_PID:-}" ]; then
+  BAC_LOCK_OWNER_PID=$$
+  export BAC_LOCK_OWNER_PID
+fi
+
+BAC_VERSION="1.0.0"
+EMPTY_OBJ='{}'
+PLUGIN_ID="phoobobo.bot-as-collie"
+META_SOURCE="plugin:phoobobo.bot-as-collie"
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+HC="${HC_BIN_PATH:-hc}"
+HERDR_APP="${HERDR_APP_BIN_PATH:-herdr-app}"
+
+STATE_DIR="${BAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bot-as-collie}"
+DATA_DIR="${BAC_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/bot-as-collie}"
+CONFIG_FILE="${BAC_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/bot-as-collie/config.toml}"
+REGISTRY="$STATE_DIR/managed.json"
+HISTORY="$STATE_DIR/history.jsonl"
+LOG="$STATE_DIR/bridge.log"
+LAST_DIR="$STATE_DIR/last"
+WORKTREE_ROOT="$DATA_DIR/worktrees"
+
+# Refuse incomplete isolation before creating any default state directory.
+if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+  if [ -z "${BAC_STATE_DIR:-}" ] || [ -z "${BAC_DATA_DIR:-}" ] || [ -z "${BAC_CONFIG:-}" ]; then
+    printf '%s\n' '{"ok":false,"error":{"code":"usage","message":"isolated scope requires explicit BAC_STATE_DIR, BAC_DATA_DIR and BAC_CONFIG"}}'
+    exit 1
+  fi
+fi
+mkdir -p "$STATE_DIR" "$LAST_DIR" 2>/dev/null
+chmod 700 "$STATE_DIR" 2>/dev/null
+
+# ---------- helpers ----------
+now() { date +%s; }
+iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+log() { printf '%s [%s] %s\n' "$(iso_now)" "${BAC_CTX:-cli}" "$*" >>"$LOG" 2>/dev/null; }
+
+die() { # die <code> <message>
+  jq -cn --arg c "$1" --arg m "$2" '{ok:false,error:{code:$c,message:$m}}'
+  log "error $1: $2"
+  exit 1
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || [ -x "$1" ] || die missing_dependency "$1 not found on PATH"; }
+
+die_kind() { # die_kind <code> <message> <kind> <support>
+  jq -cn --arg c "$1" --arg m "$2" --arg k "$3" --arg s "$4" \
+    '{ok:false,error:{code:$c,message:$m,kind:$k,kind_support:$s}}'
+  log "error $1: $2"
+  exit 1
+}
+die_owner() { # die_owner <code> <message> <row-owner> <caller>
+  jq -cn --arg c "$1" --arg m "$2" --arg o "$3" --arg call "$4" \
+    '{ok:false,error:{code:$c,message:$m,owner:(if $o=="" then null else $o end),caller_owner:(if $call=="" then null else $call end)}}'
+  log "error $1: $2"
+  exit 1
+}
+# enforce_owner strict|loose — $ENTRY and $CALLER_OWNER. No screen read, no registry write.
+# --owner is a label the local process supplies. It is not an authentication check.
+# strict: a row with an owner requires the same caller owner (read/send/answer/keys/stop/reclaim/handover/owner).
+# loose: a different caller owner is rejected; an omitted caller owner is the trusted local operator (status/result/wait).
+enforce_owner() {
+  row=$(printf '%s' "$ENTRY" | jq -r '.owner // empty')
+  call="${CALLER_OWNER:-}"
+  if [ "$1" = strict ] && [ -n "$row" ] && [ -z "$call" ]; then
+    die_owner owner_required "this task has an owner; pass --owner matching it" "$row" ""
+  fi
+  if [ -n "$row" ] && [ -n "$call" ] && [ "$row" != "$call" ]; then
+    die_owner owner_mismatch "pane is owned by another caller" "$row" "$call"
+  fi
+}
+# Durable per-pane generation. Survives process exit and reclaim. Never reset when a pane id is reused.
+# Mutual exclusion is an fcntl lock held by bin/bac-lock for one commit.
+# The lock file is never renamed or removed. flock(1) is not required.
+SEQ_FILE() { printf '%s/event-seq.json' "$STATE_DIR"; }
+LOCK_FILE() { printf '%s/generation.lock' "$STATE_DIR"; }
+bac_root() { cd "$(dirname "$(bac_resolved)")/.." && pwd -P; }
+bac_lock() {
+  command -v python3 >/dev/null 2>&1 || { log "python3 missing; generation lock not taken"; return 1; }
+  bac_dir=$(dirname "$(bac_resolved)")
+  helper=$bac_dir/bac-lock
+  [ -f "$helper" ] || { log "bac-lock missing at $helper"; return 1; }
+  if [ -n "${BAC_LOCK_SPAWN_SLEEP:-}" ]; then
+    sleep "$BAC_LOCK_SPAWN_SLEEP" >/dev/null 2>&1 &
+    printf '%s\n' "$!" >"$STATE_DIR/orphan.pid"
+  fi
+  python3 "$helper" "$@"
+}
+# paired_generation <pane> <end|require|insert> <jq-filter> [jq args...]
+# Prints the generation on success. Non-zero means this call did not replace
+# managed.json or event-seq.json and did not publish a generation.
+# 4: pane already absent. 6: another owner. 7: stdout is the locked row. 8: owner required.
+paired_generation() {
+  pane="$1"; mode="$2"; filter="$3"; shift 3
+  n=$(bac_lock paired "$(LOCK_FILE)" "$REGISTRY" "$(SEQ_FILE)" "$pane" "$mode" "$filter" "$@" 2>>"$LOG")
+  rc=$?
+  if [ "$rc" = 7 ]; then
+    printf '%s' "$n"
+    return 7
+  fi
+  if [ "$rc" = 0 ] && [ "$mode" = insert ]; then
+    printf '%s' "$n"
+    return 0
+  fi
+  [ "$rc" = 0 ] || return "$rc"
+  case "$n" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s' "$n"
+}
+next_generation() {
+  pane="${1:-}"
+  [ -n "$pane" ] || pane=__none__
+  n=$(bac_lock generation "$(LOCK_FILE)" "$(SEQ_FILE)" "$pane" 2>>"$LOG") || return 1
+  case "$n" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s' "$n"
+}
+hash_event_id() { # pane event status generation
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf 'bac.callback.v1\n%s\n%s\n%s\n%s' "$1" "$2" "$3" "$4" | sha256sum | awk '{print $1}'
+  else
+    printf 'bac.callback.v1\n%s\n%s\n%s\n%s' "$1" "$2" "$3" "$4" | shasum -a 256 | awk '{print $1}'
+  fi
+}
+bind_generation() { # bind_generation <event-json> <generation>. Does not touch event-seq.
+  pane=$(printf '%s' "$1" | jq -r '.pane_id // empty') || return 1
+  ev=$(printf '%s' "$1" | jq -r '.event // empty') || return 1
+  st=$(printf '%s' "$1" | jq -r '.status // empty') || return 1
+  gen="$2"
+  case "$gen" in ''|*[!0-9]*) return 1 ;; esac
+  eid=$(hash_event_id "$pane" "$ev" "$st" "$gen") || return 1
+  [ -n "$eid" ] || return 1
+  printf '%s' "$1" | jq -c --arg id "$eid" --argjson g "$gen" \
+    '. + {source:"bot-as-collie", version:1, event_id:$id, generation:$g, attempt:1}'
+}
+stamp_event() { # one logical event. attempt is per target and stays 1. Owner and fallback share event_id.
+  pane=$(printf '%s' "$1" | jq -r '.pane_id // empty') || return 1
+  gen=$(next_generation "$pane") || return 1
+  bind_generation "$1" "$gen"
+}
+# Allowlisted model key only. Off unless BAC_ALLOW_CODEX_CONFIG=1. Does not read other keys or log the file.
+codex_model_config() {
+  [ "${BAC_ALLOW_CODEX_CONFIG:-}" = 1 ] || return 0
+  f="${BAC_CODEX_CONFIG:-$HOME/.codex/config.toml}"
+  [ -f "$f" ] || return 0
+  awk '/^[[:space:]]*\[/ {exit} /^[[:space:]]*model[[:space:]]*=[[:space:]]*"/ { sub(/^[^=]*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' "$f"
+}
+model_json() { # $1 observed footer text or empty
+  obs="$1"
+  cfg=""
+  cfg=$(codex_model_config || true)
+  if [ -n "$obs" ]; then
+    jq -nc --arg id "$obs" --arg at "$(iso_now)" '{id:$id, provenance:"observed", observed_at:$at, freshness:"fresh", freshness_sec:0}'
+  elif [ -n "$cfg" ]; then
+    jq -nc --arg id "$cfg" --arg at "$(iso_now)" '{id:$id, provenance:"config", observed_at:$at, freshness:"not_a_session_observation", freshness_sec:null}'
+  else
+    jq -nc '{id:null, provenance:"unknown", observed_at:null, freshness:"unknown", freshness_sec:null}'
+  fi
+}
+quota_json() { jq -nc '{value:null, unit:null, provenance:"unknown", observed_at:null, freshness:"unknown"}'; }
+
+have_cmd() { command -v "$1" >/dev/null 2>&1 || [ -x "$1" ]; }
+
+# cfg_get <key>  — tiny TOML reader for `key = "value"` / `key = 123` lines.
+cfg_get() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*\$/\1/p; s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*\$/\1/p" "$CONFIG_FILE" | head -n 1
+}
+# cfg_list <key> — single-line TOML string array -> one item per line.
+cfg_list() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\[\(.*\)\][[:space:]]*\$/\1/p" "$CONFIG_FILE" | head -n 1 |
+    tr ',' '\n' | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//' | sed '/^$/d'
+}
+# cfg_array <key> — single-line TOML array of double-quoted strings -> one item per line.
+# Unlike cfg_list it keeps commas and escaped quotes inside items (e.g. "model_reasoning_effort=\"xhigh\""),
+# by parsing the array as JSON (TOML basic strings with standard escapes are valid JSON).
+# Returns 1 if the key is present but not parseable.
+cfg_array() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  raw=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\(\[.*\]\)[[:space:]]*\$/\1/p" "$CONFIG_FILE" | head -n 1)
+  [ -n "$raw" ] || return 0
+  printf '%s' "$raw" | jq -r 'if type == "array" and all(.[]; type == "string") then .[] else error("not a string array") end' 2>/dev/null
+}
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+# shellcheck disable=SC2088 # literal tilde, compared as text and then expanded via HOME
+expand_home() { case "$1" in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+abspath() { (cd "$1" 2>/dev/null && pwd -P); }
+
+registry_read() { if [ -s "$REGISTRY" ]; then cat "$REGISTRY"; else printf '{"version":1,"panes":{}}'; fi; }
+# registry_update <jq-filter> [jq args...]
+# The helper reads, runs jq, and renames while it holds the fcntl lock.
+# A failed helper leaves the previous registry in place.
+registry_update() {
+  f="$1"; shift
+  bac_lock jq-apply "$(LOCK_FILE)" "$REGISTRY" "$f" "$@" >/dev/null 2>>"$LOG"
+}
+entry_for_pane() { registry_read | jq -c --arg p "$1" '.panes[$p] // empty'; }
+# resolve <task-or-pane> -> entry JSON (with pane_id)
+resolve() {
+  registry_read | jq -c --arg t "$1" '
+    (.panes[$t] // ([.panes[] | select(.task_id == $t or .agent_name == $t)] | first)) // empty'
+}
+require_entry() {
+  [ -n "${1:-}" ] || die usage "missing <task|pane>"
+  ENTRY=$(resolve "$1")
+  [ -n "$ENTRY" ] || die not_managed "no managed pane for '$1' (see bac list)"
+  PANE=$(printf '%s' "$ENTRY" | jq -r .pane_id)
+}
+# entry_backend <entry-json> — missing means a pre-0.3.0 registry row: the Herdr TUI.
+entry_backend() { printf '%s' "${1:-$EMPTY_OBJ}" | jq -r '.backend // "herdr"'; }
+
+sanitize_id() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-' | sed 's/^-*//; s/-*$//' | cut -c1-40; }
+# hc --name: 1-32 of a-z 0-9 - _. The app shows bac_visible_name on a tab bac created.
+agent_name_for() { n="bac-$(sanitize_id "$1")"; printf '%s' "$n" | cut -c1-32 | sed 's/-*$//'; }
+bac_visible_name() { printf 'bac · %s' "$1"; }
+host_name() { hostname -s 2>/dev/null || hostname; }
+herdr_json() { "$HERDR" "$@" 2>&1; } # herdr prints JSON on stdout, JSON errors on stderr
+
+# ---------- webhook ----------
+US=$(printf '\037') # field separator for cfg_extra_webhooks (non-whitespace, keeps empty fields)
+MAX_EXTRA_WEBHOOKS=5
+
+# cfg_extra_webhooks — `[[extra_webhooks]]` tables (url / header_name / header_value, double-quoted strings)
+# -> one "url<US>header_name<US>header_value" line per table that has a url. Tables must come after all
+# top-level keys (TOML rule); any other [table] header ends the current one.
+cfg_extra_webhooks() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  awk -v us="$US" '
+    function flush() { if (in_t && url != "") printf "%s%s%s%s%s\n", url, us, hn, us, hv; url = ""; hn = ""; hv = "" }
+    /^[[:space:]]*\[\[[[:space:]]*extra_webhooks[[:space:]]*\]\][[:space:]]*(#.*)?$/ { flush(); in_t = 1; next }
+    /^[[:space:]]*\[/ { flush(); in_t = 0; next }
+    in_t && /^[[:space:]]*(url|header_name|header_value)[[:space:]]*=[[:space:]]*".*"[[:space:]]*$/ {
+      key = $0; sub(/^[[:space:]]*/, "", key); sub(/[[:space:]]*=.*$/, "", key)
+      val = $0; sub(/^[^=]*=[[:space:]]*"/, "", val); sub(/"[[:space:]]*$/, "", val)
+      if (key == "url") url = val; else if (key == "header_name") hn = val; else hv = val
+    }
+    END { flush() }' "$CONFIG_FILE" | head -n "$MAX_EXTRA_WEBHOOKS"
+}
+url_host() { printf '%s' "$1" | sed 's#^[a-z]*://##; s#/.*##'; }
+
+# Owner names: who launched / owns a task (e.g. "dot", "canmouzhang"). Kept to a safe charset because they
+# end up in log lines, registry keys and config lookups.
+OWNER_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$'
+valid_owner() { printf '%s' "$1" | grep -Eq "$OWNER_RE"; }
+
+# cfg_owners — named callback targets -> one "name<US>url<US>header_name<US>header_value" line each.
+# Accepts `[[owners]]` tables with `name = "..."` and `[owners.<name>]` / `[owners."<name>"]` tables.
+# Like [[extra_webhooks]], these tables must come after all top-level keys.
+cfg_owners() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  awk -v us="$US" '
+    function flush() { if (in_t && name != "" && url != "") printf "%s%s%s%s%s%s%s\n", name, us, url, us, hn, us, hv; name = ""; url = ""; hn = ""; hv = "" }
+    /^[[:space:]]*\[\[[[:space:]]*owners[[:space:]]*\]\][[:space:]]*(#.*)?$/ { flush(); in_t = 1; next }
+    /^[[:space:]]*\[[[:space:]]*owners\.[^]]+\][[:space:]]*(#.*)?$/ {
+      flush(); in_t = 1; n = $0; sub(/^[[:space:]]*\[[[:space:]]*owners\./, "", n); sub(/\].*$/, "", n)
+      gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", n); name = n; next
+    }
+    /^[[:space:]]*\[/ { flush(); in_t = 0; next }
+    in_t && /^[[:space:]]*(name|url|header_name|header_value)[[:space:]]*=[[:space:]]*".*"[[:space:]]*$/ {
+      key = $0; sub(/^[[:space:]]*/, "", key); sub(/[[:space:]]*=.*$/, "", key)
+      val = $0; sub(/^[^=]*=[[:space:]]*"/, "", val); sub(/"[[:space:]]*$/, "", val)
+      if (key == "name") name = val; else if (key == "url") url = val; else if (key == "header_name") hn = val; else hv = val
+    }
+    END { flush() }' "$CONFIG_FILE"
+}
+# cfg_owner_target <name> -> "url<US>header_name<US>header_value" for that owner, or nothing.
+cfg_owner_target() {
+  cfg_owners | while IFS="$US" read -r on ou ohn ohv; do
+    [ "$on" = "$1" ] && { printf '%s%s%s%s%s\n' "$ou" "$US" "$ohn" "$US" "$ohv"; break; }
+  done
+}
+
+# post_sync <label> <url> <header-name> <header-value> <timeout> <payload> — foreground POST, logs host only.
+# Returns 0 on HTTP 2xx. Only ever called from a background job, so hooks never wait on it.
+post_sync() {
+  label="$1"; purl="$2"; phn="$3"; phv="$4"; ptmo="$5"; ppayload="$6"
+  phost=$(url_host "$purl")
+  # Header passed via curl config on stdin so it never shows in `ps`.
+  out="$STATE_DIR/.curl.$$.$(printf '%s' "$label" | tr -c 'A-Za-z0-9_-' '_')"
+  {
+    printf 'url = "%s"\n' "$purl"
+    [ -n "$phn" ] && printf 'header = "%s: %s"\n' "$phn" "$phv"
+    printf 'header = "Content-Type: application/json"\n'
+  } | curl -sS -o /dev/null -w '%{http_code}' --max-time "$ptmo" -X POST --data-binary "$ppayload" -K - >"$out" 2>&1
+  rc=$?
+  code=$(tail -c 200 "$out" 2>/dev/null); rm -f "$out"
+  tag="webhook"; [ "$label" = primary ] || tag="webhook[$label]"
+  log "$tag POST host=$phost rc=$rc http=$code event=$(printf '%s' "$ppayload" | jq -c '{event,task_id,pane_id,status,owner,route}')"
+  [ "$rc" = 0 ] || return 1
+  case "$code" in 2[0-9][0-9]) return 0 ;; esac
+  return 1
+}
+# post_webhook — same, as a detached background job.
+post_webhook() { ( post_sync "$@" ) </dev/null >/dev/null 2>&1 & }
+
+config_mode_ok() {
+  m=$(file_mode "$CONFIG_FILE")
+  case "$m" in 600 | 400) return 0 ;; *) log "webhook skipped: $CONFIG_FILE mode is $m, must be 600 (chmod 600)"; return 1 ;; esac
+}
+
+# with_route <payload> <route> [fallback-reason] — tag a payload with how it was routed.
+with_route() {
+  printf '%s' "$1" | jq -c --arg r "$2" --arg f "${3:-}" '. + {route:$r} + (if $f == "" then {} else {fallback_reason:$f} end)'
+}
+
+webhook_timeout() { t="$(cfg_get webhook_timeout_sec)"; printf '%s' "${t:-5}"; }
+
+# notify <event-json> — route a status event (docs/decisions/0004). Never blocks the caller.
+#  * payload.owner set and `[[owners]]` has a target for it -> POST to that target only; if that fails
+#    (curl error or non-2xx), POST to the primary target instead (route "fallback").
+#  * no owner / owner without a target / bad owner URL -> primary target (route "primary"/"fallback").
+#  * [[extra_webhooks]] keep getting every event (route "extra"), except a URL the owner route already used.
+notify() {
+  # Per target: one HTTP attempt (attempt stays 1). A lost or non-2xx owner response also posts the same
+  # event_id to the primary. That can deliver twice to one logical consumer that watches both. Consumers dedupe
+  # on event_id. Restart does not replay a payload that was never stamped. Extras and the primary are trusted
+  # metadata receivers, not an isolation boundary.
+  payload=$(stamp_event "$1") || { log "event stamp failed"; return 1; }
+  notify_ready "$payload"
+}
+# notify_ready <stamped-json> — route a payload that already has event_id and generation.
+# Returns 0 once the background sends are started. It does not wait for HTTP,
+# and a later HTTP failure is not a rollback of the local commit.
+notify_ready() {
+  payload="$1"
+  n_owner=$(printf '%s' "$payload" | jq -r '.owner // empty' 2>/dev/null)
+  tmo=$(webhook_timeout); skip_url=""; n_reason=""
+  if [ -n "$n_owner" ]; then
+    target=""; [ -f "$CONFIG_FILE" ] && target=$(cfg_owner_target "$n_owner")
+    if [ -z "$target" ]; then
+      n_reason=owner_not_configured
+    elif ! config_mode_ok; then
+      n_reason=owner_config_insecure
+    else
+      ourl=$(printf '%s' "$target" | cut -d "$US" -f 1)
+      case "$ourl" in
+        http://* | https://*)
+          if is_dots_target "$ourl"; then dots_eval; fi
+          if is_dots_target "$ourl" && [ "$DOTS_ON" != 1 ]; then
+            log "webhook[owner:$n_owner] skipped: dots module off ($DOTS_WHY)"
+            n_reason=dots_unavailable
+          else
+            skip_url="$ourl"
+            ohn=$(printf '%s' "$target" | cut -d "$US" -f 2); ohv=$(printf '%s' "$target" | cut -d "$US" -f 3-)
+            opayload=$(with_route "$payload" owner)
+            fpayload=$(with_route "$payload" fallback owner_delivery_failed)
+            (
+              post_sync "owner:$n_owner" "$ourl" "$ohn" "$ohv" "$tmo" "$opayload" || {
+                log "owner $n_owner delivery failed; falling back to primary"
+                notify_primary_sync "$fpayload"
+              }
+            ) </dev/null >/dev/null 2>&1 &
+          fi
+          ;;
+        *) n_reason=owner_url_invalid; log "webhook[owner:$n_owner] skipped: url must start with http:// or https://" ;;
+      esac
+    fi
+  fi
+  if [ -z "$skip_url" ]; then
+    if [ -n "$n_reason" ]; then ppayload=$(with_route "$payload" fallback "$n_reason"); else ppayload=$(with_route "$payload" primary); fi
+    ( notify_primary_sync "$ppayload" ) </dev/null >/dev/null 2>&1 &
+  fi
+  notify_extra "$(with_route "$payload" extra)" "$skip_url"
+  return 0
+}
+publish_built() { # publish_built <event-json> <generation>
+  payload=$(bind_generation "$1" "$2") || return 1
+  notify_ready "$payload"
+}
+
+# notify_primary_sync <payload> — the primary (fallback) target: webhook_url + header, env overridable.
+notify_primary_sync() {
+  payload="$1"
+  url="${BAC_WEBHOOK_URL:-$(cfg_get webhook_url)}"
+  if [ -z "$url" ]; then
+    log "webhook skipped (no config: set webhook_url in $CONFIG_FILE): $(printf '%s' "$payload" | jq -c '{event,task_id,pane_id,status}')"
+    return 0
+  fi
+  if [ -f "$CONFIG_FILE" ] && [ -z "${BAC_WEBHOOK_URL:-}" ]; then
+    config_mode_ok || return 0
+  fi
+  hname="${BAC_WEBHOOK_HEADER_NAME:-$(cfg_get webhook_header_name)}"
+  hval="${BAC_WEBHOOK_HEADER_VALUE:-$(cfg_get webhook_header_value)}"
+  post_sync primary "$url" "$hname" "$hval" "$(webhook_timeout)" "$payload"
+}
+
+# Extra receivers (e.g. a local dots-tunnel-bridge) get every event. Config file only, same 600 rule.
+# notify_extra <payload> [skip-url]: skip-url is the owner target already posted to (no duplicate delivery).
+notify_extra() {
+  payload="$1"; skip="${2:-}"
+  [ -f "$CONFIG_FILE" ] || return 0
+  extras=$(cfg_extra_webhooks)
+  [ -n "$extras" ] || return 0
+  config_mode_ok || return 0
+  tmo=$(webhook_timeout)
+  i=0
+  while IFS="$US" read -r xurl xhn xhv; do
+    i=$((i + 1))
+    if [ -n "$skip" ] && [ "$xurl" = "$skip" ]; then log "webhook[x$i] skipped: same target as the owner route"; continue; fi
+    if is_dots_target "$xurl"; then dots_eval; fi
+    if is_dots_target "$xurl" && [ "$DOTS_ON" != 1 ]; then
+      log "webhook[x$i] skipped: dots module off ($DOTS_WHY)"
+      continue
+    fi
+    case "$xurl" in
+      http://* | https://*) post_webhook "x$i" "$xurl" "$xhn" "$xhv" "$tmo" "$payload" ;;
+      *) log "webhook[x$i] skipped: url must start with http:// or https://" ;;
+    esac
+  done <<EOF_EXTRA
+$extras
+EOF_EXTRA
+}
+
+build_event() { # build_event <event> <status> <entry-json> [extra-json]
+  jq -cn --arg event "$1" --arg status "$2" --argjson e "${3:-$EMPTY_OBJ}" --argjson x "${4:-$EMPTY_OBJ}" \
+    --arg host "$(host_name)" --arg ts "$(iso_now)" '
+    {source:"bot-as-collie", version:1, event:$event, hostname:$host,
+     task_id:($e.task_id // null), pane_id:($e.pane_id // null), workspace_id:($e.workspace_id // null),
+     agent_kind:($e.kind // null), agent_name:($e.agent_name // null), origin:($e.origin // null), owner:($e.owner // null),
+     backend:($e.backend // "herdr"),
+     repo:($e.repo // null), worktree:($e.worktree // null), branch:($e.branch // null),
+     status:(if $status == "" then null else $status end), ts:$ts} + $x'
+}
+
+set_marker() { # set_marker <pane> <task>
+  if [ "$(entry_backend "$(entry_for_pane "$1")")" = hc ]; then
+    "$HC" label "$1" bac=managed "bac_task=$2" >/dev/null 2>&1 || log "hc label failed for $1"
+    return
+  fi
+  "$HERDR" pane report-metadata "$1" --source "$META_SOURCE" --display-agent "bac: $2" \
+    --token "bac=managed" --token "bac_task=$2" >/dev/null 2>&1 || log "marker set failed for $1"
+}
+clear_marker() {
+  "$HERDR" pane report-metadata "$1" --source "$META_SOURCE" --clear-display-agent \
+    --clear-token bac --clear-token bac_task --clear-token grokbot --clear-token grokbot_task >/dev/null 2>&1 || true
+}
+
+# ---------- screen classification (codex) ----------
+# Herdr (0.9.5) reports Codex (0.166) startup dialogs and a never-prompted session as idle/done. bac looks at
+# the bottom of the visible screen to tell those apart from a finished turn (docs/decisions/0004).
+# screen_bottom <pane> [lines] — last non-blank lines of the visible screen.
+# SCREEN_BACKEND=hc reads via `hc read` (plain text when piped). Unset stays on the Herdr TUI.
+screen_bottom() {
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then
+    "$HC" read "$1" --lines 80 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n "${2:-16}"
+    return
+  fi
+  "$HERDR" pane read "$1" --source visible --lines 60 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n "${2:-16}"
+}
+
+# classify_text — reads screen text on stdin, prints one of:
+#   hooks_review   Codex "Hooks need review" startup dialog / banner (needs a trust decision)
+#   question       a question dialog is open, or queued ("⇧← to answer")
+#   dialog         another numbered choice dialog ("enter confirm|submit")
+#   fresh          main composer of a session that never ran a turn ("0 in · 0 out")
+#   ready          main composer of a session that has run
+#   (empty)        anything else (working, splash, unknown)
+classify_text() {
+  t=$(cat)
+  if printf '%s\n' "$t" | grep -Eiq 'hooks? needs? review|t trust all|continue without trusting'; then echo hooks_review; return; fi
+  if printf '%s\n' "$t" | grep -Eq 'to answer[[:space:]]*$|[?] [0-9]+ questions?[[:space:]]*$'; then echo question; return; fi
+  if printf '%s\n' "$t" | grep -Eiq 'trust this folder[?]|do you trust the (contents of this directory|files in this folder)[?]'; then echo dialog; return; fi
+  if printf '%s\n' "$t" | grep -Eq 'enter (submit|confirm|continue)' && printf '%s\n' "$t" | grep -Eq '^[[:space:]]*(› )?[[:space:]]*[0-9]+\. '; then
+    if printf '%s\n' "$t" | grep -Eq 'enter submit'; then echo question; else echo dialog; fi
+    return
+  fi
+  if printf '%s\n' "$t" | grep -Eq '^›' && printf '%s\n' "$t" | grep -Eq 'Context [0-9]+% used|for shortcuts'; then
+    if printf '%s\n' "$t" | grep -Eq '(^|· )0 in · 0 out'; then echo fresh; else echo ready; fi
+    return
+  fi
+}
+screen_state() { screen_bottom "$1" 16 | classify_text; }
+# codex_model_line <pane> — e.g. "GPT-6.1-Sol xhigh" from the Codex footer (first segment before " · ").
+codex_model_line() {
+  screen_bottom "$1" 6 | grep -E 'Context [0-9]+% used' | tail -n 1 | sed 's/^[[:space:]]*//; s/ · .*$//' | head -c 80
+}
+
+# ---------- herdr-core (hc) backend ----------
+# Status is whatever the program reports with OSC 7501. hc stores it and never infers it.
+# Codex (OSC 7501, app=codex) and Grok Build (≥ 1.0.52) report natively, and hc answers the
+# `OSC 7501 ; ?` query, so a wrapper that also emits 7501 would clobber those reports.
+# A codex that never reports still gets screen classification (the same rules as the TUI path).
+# `auto` (the default) launches on hc when the hc module is on.
+# The Herdr TUI is the fallback when hc is missing, its server does not start, or the module is disabled.
+# Rows already in the registry stay on the backend they were recorded with (no field = TUI).
+# Modules (docs/decisions/0006): core is always on; herdr_tui, hc, and dots turn on from a probe
+# unless [modules.<id>] enabled = true|false overrides it. Dots targets are only the dots-bridge
+# endpoint (default 127.0.0.1:8765). Other extra webhooks are not gated.
+
+# hc_core_up — 0 when `hc server status` returns a running core (it starts one if needed).
+hc_core_up() {
+  have_cmd "$HC" || return 1
+  out=$("$HC" server status --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e '(.pid | type) == "number"' >/dev/null 2>&1
+}
+
+# herdr_server_up — 0 when `herdr status server --json` says the TUI server is running.
+# Verified against herdr 0.9.5: the command exits 0 and prints {"running":true|false,...}; it does not start the server.
+herdr_server_up() {
+  have_cmd "$HERDR" || return 1
+  out=$("$HERDR" status server --json 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e '.running == true' >/dev/null 2>&1
+}
+
+# module_config_enabled <id> — prints true, false, or nothing. Reads [modules.<id>] enabled = true|false.
+module_config_enabled() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  awk -v name="$1" '
+    $0 ~ "^[[:space:]]*\\[modules\\." name "\\][[:space:]]*(#.*)?$" { in_t = 1; next }
+    /^[[:space:]]*\[/ { in_t = 0 }
+    in_t && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*(#.*)?$/ {
+      v = $0
+      sub(/^[[:space:]]*enabled[[:space:]]*=[[:space:]]*/, "", v)
+      sub(/[[:space:]].*$/, "", v)
+      print v
+      exit
+    }
+  ' "$CONFIG_FILE"
+}
+
+dots_token_file() {
+  if [ -n "${BAC_DOTS_TOKEN_FILE:-}" ]; then printf '%s' "$BAC_DOTS_TOKEN_FILE"; return; fi
+  printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/dots-bridge/herdr_webhook_token"
+}
+dots_probe_origin() {
+  u="${BAC_DOTS_PROBE_URL:-http://127.0.0.1:8765/}"
+  printf '%s' "$u" | sed 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##; s#/.*##'
+}
+# is_dots_target <url> — the dots-bridge endpoint only, not every extra webhook.
+is_dots_target() {
+  [ "$(url_host "$1")" = "$(dots_probe_origin)" ]
+}
+
+# dots_eval — sets DOTS_ON (0|1) and DOTS_WHY. Cached for this process.
+dots_eval() {
+  [ "${DOTS_EVAL_DONE:-}" = 1 ] && return 0
+  DOTS_EVAL_DONE=1
+  DOTS_PROBE_OK=0
+  ov=$(module_config_enabled dots)
+  DOTS_CONFIG="$ov"
+  # Explicitly disabled means no token-file or network probe either.
+  if [ "$ov" = false ]; then
+    DOTS_ON=0
+    DOTS_PROBE_REASON="probe skipped: disabled in config"
+    DOTS_WHY="$DOTS_PROBE_REASON"
+    return 0
+  fi
+  f=$(dots_token_file)
+  if [ ! -f "$f" ]; then
+    DOTS_PROBE_REASON="token file missing"
+  elif [ ! -s "$f" ]; then
+    DOTS_PROBE_REASON="token file empty"
+  else
+    dm=$(file_mode "$f")
+    case "$dm" in
+      600 | 400)
+        purl="${BAC_DOTS_PROBE_URL:-http://127.0.0.1:8765/}"
+        if curl -sS -o /dev/null --connect-timeout 1 --max-time 1 "$purl" 2>/dev/null; then
+          DOTS_PROBE_OK=1
+          DOTS_PROBE_REASON="listening at $(dots_probe_origin) and token file present"
+        else
+          DOTS_PROBE_REASON="not accepting connections at $(dots_probe_origin)"
+        fi
+        ;;
+      *) DOTS_PROBE_REASON="token file mode is ${dm:-unknown}, must be 600" ;;
+    esac
+  fi
+  if [ "$ov" = true ]; then
+    DOTS_ON=1
+    if [ "$DOTS_PROBE_OK" = 1 ]; then DOTS_WHY="enabled in config; $DOTS_PROBE_REASON"; else DOTS_WHY="enabled in config; probe failed: $DOTS_PROBE_REASON"; fi
+  elif [ "$DOTS_PROBE_OK" = 1 ]; then
+    DOTS_ON=1
+    DOTS_WHY="$DOTS_PROBE_REASON"
+  else
+    DOTS_ON=0
+    DOTS_WHY="$DOTS_PROBE_REASON"
+  fi
+}
+
+# module_fill <id> — sets MOD_PROBE (0|1), MOD_ENABLED (0|1), MOD_CONFIG, MOD_REASON.
+module_fill() {
+  MOD_CONFIG=$(module_config_enabled "$1")
+  MOD_PROBE=0
+  MOD_REASON=""
+  case "$1" in
+    core)
+      MOD_PROBE=1
+      MOD_REASON="bac core" ;;
+    herdr_tui)
+      if ! have_cmd "$HERDR"; then
+        MOD_REASON="herdr not on PATH"
+      elif herdr_server_up; then
+        MOD_PROBE=1
+        MOD_REASON="herdr status server running"
+      else
+        MOD_REASON="herdr server not running"
+      fi ;;
+    hc)
+      if ! have_cmd "$HC"; then
+        MOD_REASON="hc not on PATH"
+      elif hc_core_up; then
+        MOD_PROBE=1
+        MOD_REASON="hc server status returned a pid"
+      else
+        MOD_REASON="hc server not reachable"
+      fi ;;
+    dots)
+      dots_eval
+      MOD_PROBE=$DOTS_PROBE_OK
+      MOD_REASON=$DOTS_WHY
+      MOD_ENABLED=$DOTS_ON
+      MOD_CONFIG=$DOTS_CONFIG
+      return 0 ;;
+    *) MOD_REASON="unknown module"; return 0 ;;
+  esac
+  if [ "$MOD_CONFIG" = false ]; then
+    MOD_ENABLED=0
+    MOD_REASON="disabled in config; $MOD_REASON"
+  elif [ "$MOD_CONFIG" = true ]; then
+    MOD_ENABLED=1
+    if [ "$MOD_PROBE" = 1 ]; then MOD_REASON="enabled in config; $MOD_REASON"; else MOD_REASON="enabled in config; probe failed: $MOD_REASON"; fi
+  else
+    MOD_ENABLED=$MOD_PROBE
+  fi
+}
+
+module_json_one() {
+  module_fill "$1"
+  jq -nc --arg id "$1" --argjson probe_ok "$MOD_PROBE" --argjson enabled "$MOD_ENABLED" \
+    --arg cfg "$MOD_CONFIG" --arg reason "$MOD_REASON" \
+    '{id:$id, probe_ok:($probe_ok == 1), enabled:($enabled == 1),
+      config:(if $cfg == "" then null elif $cfg == "true" then true else false end), reason:$reason}'
+}
+modules_json() {
+  {
+    module_json_one core
+    module_json_one herdr_tui
+    module_json_one hc
+    module_json_one dots
+  } | jq -sc .
+}
+
+# resolve_launch_backend <explicit> — sets LAUNCH_BACKEND. Flag, else BAC_BACKEND, else config, else auto.
+resolve_launch_backend() {
+  sel="${1:-}"
+  [ -n "$sel" ] || sel="${BAC_BACKEND:-}"
+  [ -n "$sel" ] || sel="$(cfg_get backend)"
+  case "$sel" in
+    herdr | hc) LAUNCH_BACKEND=$sel; return 0 ;;
+    "" | auto)
+      ov_hc=$(module_config_enabled hc)
+      ov_h=$(module_config_enabled herdr_tui)
+      if [ "$ov_hc" != false ] && { [ "$ov_hc" = true ] || hc_core_up; }; then
+        LAUNCH_BACKEND=hc
+        return 0
+      fi
+      if [ "$ov_h" = false ]; then
+        die herdr_unavailable "hc is unavailable and herdr_tui is disabled in config"
+      fi
+      if [ "$ov_h" = true ] || herdr_server_up; then
+        log "auto: hc is missing, disabled, or its server did not start; launching on herdr"
+        LAUNCH_BACKEND=herdr
+        return 0
+      fi
+      if have_cmd "$HERDR"; then
+        die herdr_unavailable "herdr is installed but its server is not running (herdr status server)"
+      fi
+      die missing_dependency "hc server is not reachable and herdr was not found" ;;
+    *) die usage "--backend / backend must be auto, herdr, or hc" ;;
+  esac
+}
+
+hc_get_json() { "$HC" get --json "$1" 2>/dev/null; }
+# hc_status_word <terminal> — OSC root state (idle/working/done/blocked/error) or empty.
+hc_status_word() {
+  hc_get_json "$1" | jq -r 'if (.status|type) == "object" then (.status.state // empty) else empty end' 2>/dev/null
+}
+hc_status_kind() {
+  hc_get_json "$1" | jq -r 'if (.status|type) == "object" then (.status.kind // empty) else empty end' 2>/dev/null
+}
+# hc_agent_compat <terminal> — a herdr-shaped agent object so status/result stay readable.
+hc_agent_compat() {
+  js=$(hc_get_json "$1") || { printf 'null'; return; }
+  k=$(printf '%s' "${ENTRY:-$EMPTY_OBJ}" | jq -r '.kind // empty')
+  n=$(printf '%s' "${ENTRY:-$EMPTY_OBJ}" | jq -r '.agent_name // empty')
+  printf '%s' "$js" | jq -c --arg kind "$k" --arg name "$n" '
+    if type != "object" or .error or (.address == null) then null else {
+      agent:(if $kind == "" then null else $kind end), name:(.name // (if $name == "" then null else $name end)),
+      agent_status:(if (.status|type) == "object" then .status.state else null end),
+      pane_id:.address, workspace_id:null, cwd:.cwd, foreground_cwd:(.foreground.cwd // .cwd),
+      completion_seq:.turn, terminal_title_stripped:(.title // "")
+    } end' 2>/dev/null || printf 'null'
+}
+
+# Remember a status we deliberately did not publish, so the next identical observation stays quiet.
+remember_status() { printf '%s %s\n' "$2" "$(now)" >"$1"; }
+
+# commit_notify_end <pane> <entry> <webhook-event> <history-ended>
+# 0: registry removal, generation, callback start, and history all finished.
+# 4: pane already absent; nothing new was stamped.
+# 5: registry and generation are already committed; callback or history did not finish.
+# other: stopped before either file was replaced.
+commit_notify_end() {
+  pane="$1"; entry="$2"; wev="$3"; ended="$4"
+  own="${CALLER_OWNER:-}"
+  gen=$(paired_generation "$pane" end \
+    'if ($own == "" or (.panes[$p].owner // "") == $own) then del(.panes[$p]) else . end' \
+    --arg p "$pane" --arg own "$own")
+  rc=$?
+  if [ "$rc" != 0 ]; then
+    if [ "$rc" = 1 ] && [ -n "$own" ]; then
+      cur=$(entry_for_pane "$pane")
+      got=$(printf '%s' "$cur" | jq -r '.owner // empty' 2>/dev/null || true)
+      if [ -n "$cur" ] && [ "$got" != "$own" ]; then
+        log "$wev $pane owner did not match at commit; registry was not changed"
+        return 6
+      fi
+    fi
+    log "$wev $pane stopped before commit rc=$rc"
+    return "$rc"
+  fi
+  built=$(build_event "$wev" "" "$entry") || { log "$wev $pane committed; callback was not built"; return 5; }
+  publish_built "$built" "$gen" || { log "$wev $pane committed; callback was not started"; return 5; }
+  idf=$(printf '%s' "$pane" | tr ':' '_')
+  rm -f "$LAST_DIR/$idf" "$LAST_DIR/$idf.reported" "$LAST_DIR/$idf.screenpoll"
+  printf '%s\n' "$entry" | jq -c --arg ev "$ended" --arg t "$(iso_now)" '. + {ended:$ev, ended_at:$t}' >>"$HISTORY" \
+    || { log "$wev $pane committed and callback started; history was not appended"; return 5; }
+  return 0
+}
+finish_commit_rc() { # finish_commit_rc <rc> <what>
+  case "$1" in
+    0) return 0 ;;
+    4) die not_managed "$2 found the pane already absent; this call did not stamp or send a callback" ;;
+    5) die event_committed "$2 already committed the registry change and generation. The callback may be unsent, or it was started and the history row was not appended. A retry will not send another event" ;;
+    6) die_owner owner_mismatch "$2 owner did not match at commit; the registry was not changed" "" "${CALLER_OWNER:-}" ;;
+    *) die lock_unavailable "$2 stopped before commit; the registry and generation were not changed and no webhook was sent" ;;
+  esac
+}
+
+# note_seen <pane> <status> — record an observation without a generation or webhook.
+note_seen() {
+  bac_lock jq-apply "$(LOCK_FILE)" "$REGISTRY" \
+    'if .panes[$p] then .panes[$p].seen_status=$s | .panes[$p].seen_at=$t else . end' \
+    --arg p "$1" --arg s "$2" --argjson t "$(now)" >/dev/null 2>>"$LOG"
+}
+# deliver_status <pane> <entry> <raw> <final> <reason> — debounce + webhook. Same pairs as the TUI hook.
+# The seen/publish decision and the generation increment share one fcntl commit.
+deliver_status() {
+  pane="$1"; entry="$2"; raw="$3"; st="$4"; reason="$5"
+  [ -n "$entry" ] || return 0
+  lastf="$LAST_DIR/$(printf '%s' "$pane" | tr ':' '_')"
+  deb=$(cfg_get debounce_sec); deb=${deb:-15}
+  gen=$(bac_lock paired "$(LOCK_FILE)" "$REGISTRY" "$(SEQ_FILE)" "$pane" status \
+    '(.panes[$p].seen_status // "") as $prev | (.panes[$p].seen_at // 0) as $pts
+     | ( ($prev == "done" and ($s == "idle" or $s == "done"))
+         or ($prev == "idle" and ($s == "idle" or $s == "done"))
+         or ($prev == "blocked" and $s == "blocked" and (($now - $pts) < $deb)) ) as $drop
+     | .panes[$p].seen_status = $s | .panes[$p].seen_at = $now
+     | if $drop then . else
+         (.panes[$p].last_status = $s | .panes[$p].last_status_at = $t
+          | .panes[$p].blocked_reason = (if $r == "" then null else $r end))
+       end
+     | {publish:($drop|not), doc:.}' \
+    --arg p "$pane" --arg s "$st" --arg t "$(iso_now)" --arg r "$reason" \
+    --argjson now "$(now)" --argjson deb "$deb" 2>>"$LOG")
+  rc=$?
+  if [ "$rc" = 4 ]; then
+    log "status $pane ignored: pane is not registered; no row was created and no webhook was sent"
+    return 0
+  fi
+  if [ "$rc" != 0 ]; then
+    log "status $pane stopped before commit rc=$rc"
+    return "$rc"
+  fi
+  if [ "$gen" = debounce ]; then
+    log "debounced $pane -> $st"
+    remember_status "$lastf" "$st"
+    return 0
+  fi
+  case "$gen" in ''|*[!0-9]*) log "status $pane bad generation"; return 1 ;; esac
+  built=$(build_event agent_status "$st" "$entry" "$(jq -cn --arg r "$reason" --arg h "$raw" \
+    '{herdr_status:$h} + (if $r == "" then {} else {blocked_reason:$r} end)')") || {
+    log "status $pane committed; callback was not built"
+    return 5
+  }
+  publish_built "$built" "$gen" || { log "status $pane committed; callback was not started"; return 5; }
+  remember_status "$lastf" "$st"
+  return 0
+}
+
+# hc_emit_word <pane> <entry> <word> <status-json> — map one OSC word onto deliver_status.
+# `error` is delivered as blocked (blocked_reason=error) so existing consumers still wake;
+# herdr_status keeps the raw word. The status message is never copied into the payload.
+hc_emit_word() {
+  pane="$1"; entry="$2"; word="$3"; sj="$4"
+  lastf="$LAST_DIR/$(printf '%s' "$pane" | tr ':' '_')"
+  # Only v1 completion states can become callbacks. Backend observations such
+  # as unknown are useful for debounce, but are not completion claims.
+  case "$word" in
+    working | done | idle | blocked | error) ;;
+    *)
+      note_seen "$pane" "$word" || log "ignored status $pane: seen-status was not recorded"
+      remember_status "$lastf" "$word"
+      return 0 ;;
+  esac
+  if [ "$(printf '%s' "$entry" | jq -r 'if .armed == false then "no" else "yes" end')" = no ]; then
+    note_seen "$pane" "$word" || log "not armed $pane: seen-status was not recorded"
+    printf '%s %s\n' "$word" "$(now)" >"$lastf"
+    log "not armed yet $pane $word"
+    return 0
+  fi
+  if [ "$word" = working ]; then
+    note_seen "$pane" "$word" || log "working $pane: seen-status was not recorded"
+    printf '%s %s\n' "$word" "$(now)" >"$lastf"
+    return 0
+  fi
+  final="$word"; reason=""; kindr=$(printf '%s' "$sj" | jq -r '.kind // empty' 2>/dev/null)
+  if [ "$word" = error ]; then final=blocked; reason=error; fi
+  if [ "$word" = blocked ]; then
+    final=blocked
+    case "$kindr" in permission | question | auth) reason="$kindr" ;; esac
+  fi
+  if [ "$(printf '%s' "$entry" | jq -r '.kind // empty')" = codex ] && [ "$word" != working ]; then
+    ss=$(screen_state "$pane")
+    case "$ss" in
+      hooks_review | question | dialog) final=blocked; reason="$ss" ;;
+      fresh)
+        lu=$(printf '%s' "$entry" | jq -r '.launching_until // 0')
+        if [ "$(now)" -lt "${lu:-0}" ]; then log "fresh $pane while launching: ignored"; return 0; fi
+        if [ "$(printf '%s' "$entry" | jq -r '.origin')" = launched ]; then final=blocked; reason=prompt_not_submitted; else final=idle; reason=""; fi ;;
+    esac
+  fi
+  deliver_status "$pane" "$entry" "$word" "$final" "$reason"
+}
+
+hc_baseline_terminal() { # one Terminal from a snapshot: seed, or catch up a missed change
+  pane=$(printf '%s' "$1" | jq -r '.address // empty' 2>/dev/null)
+  [ -n "$pane" ] || return 0
+  entry=$(entry_for_pane "$pane")
+  [ -n "$entry" ] || return 0
+  word=$(printf '%s' "$1" | jq -r 'if (.status|type) == "object" then (.status.state // empty) elif (.status|type) == "string" then .status else empty end' 2>/dev/null)
+  idf=$(printf '%s' "$pane" | tr ':' '_')
+  [ "$(printf '%s' "$1" | jq -r '.reported // false' 2>/dev/null)" = true ] && touch "$LAST_DIR/$idf.reported"
+  if [ ! -f "$LAST_DIR/$idf" ]; then
+    if [ -n "$word" ]; then
+      note_seen "$pane" "$word" || log "baseline $pane: seen-status was not recorded"
+      printf '%s %s\n' "$word" "$(now)" >"$LAST_DIR/$idf"
+    fi
+    return 0
+  fi
+  [ -n "$word" ] || return 0
+  last=$(cat "$LAST_DIR/$idf" 2>/dev/null || true); last_st=${last%% *}
+  [ "$last_st" = "$word" ] && return 0
+  sj=$(printf '%s' "$1" | jq -c 'if (.status|type) == "object" then .status else {state:(.status // "")} end' 2>/dev/null)
+  hc_emit_word "$pane" "$entry" "$word" "${sj:-{\}}"
+}
+
+hc_on_closed() {
+  entry=$(entry_for_pane "$1")
+  [ -n "$entry" ] || return 0
+  commit_notify_end "$1" "$entry" pane_closed "$2" || return $?
+  log "hc $2 $1"
+}
+
+# Codex with no OSC report yet: classify the screen, same rules as the TUI hook. Throttled.
+hc_on_foreground() {
+  pane="$1"
+  entry=$(entry_for_pane "$pane")
+  [ -n "$entry" ] || return 0
+  [ "$(printf '%s' "$entry" | jq -r '.kind // empty')" = codex ] || return 0
+  idf=$(printf '%s' "$pane" | tr ':' '_')
+  [ -f "$LAST_DIR/$idf.reported" ] && return 0
+  if [ -f "$LAST_DIR/$idf.screenpoll" ]; then
+    pt=$(cat "$LAST_DIR/$idf.screenpoll" 2>/dev/null || echo 0)
+    [ $(($(now) - ${pt:-0})) -lt 2 ] && return 0
+  fi
+  printf '%s\n' "$(now)" >"$LAST_DIR/$idf.screenpoll"
+  if screen_busy "$pane"; then
+    note_seen "$pane" working || log "foreground $pane: seen-status was not recorded"
+    printf '%s %s\n' working "$(now)" >"$LAST_DIR/$idf"
+    return 0
+  fi
+  ss=$(screen_state "$pane")
+  case "$ss" in
+    hooks_review | question | dialog) hc_emit_word "$pane" "$entry" blocked "$(jq -cn --arg k "$ss" '{state:"blocked",kind:$k}')" ;;
+    fresh) hc_emit_word "$pane" "$entry" "done" '{"state":"done"}' ;;
+    ready) hc_emit_word "$pane" "$entry" idle '{"state":"idle"}' ;;
+  esac
+}
+
+apply_hc_event() {
+  printf '%s' "$1" | jq -e . >/dev/null 2>&1 || { log "hc event ignored (not json)"; return 0; }
+  if printf '%s' "$1" | jq -e '(.terminals | type) == "array" and (.method | not)' >/dev/null 2>&1; then
+    tmp="$STATE_DIR/.evterms.$$"
+    printf '%s' "$1" | jq -c '.terminals[]?' >"$tmp" 2>/dev/null || true
+    while IFS= read -r term; do
+      [ -n "$term" ] && hc_baseline_terminal "$term"
+    done <"$tmp"
+    rm -f "$tmp"
+    return 0
+  fi
+  method=$(printf '%s' "$1" | jq -r '.method // empty' 2>/dev/null)
+  case "$method" in
+    heartbeat) return 0 ;;
+    missed)
+      tmp="$STATE_DIR/.evmiss.$$"
+      printf '%s' "$1" | jq -c '.params.terminals[]?' >"$tmp" 2>/dev/null || true
+      while IFS= read -r term; do
+        [ -n "$term" ] && hc_baseline_terminal "$term"
+      done <"$tmp"
+      rm -f "$tmp"
+      return 0 ;;
+    event)
+      type=$(printf '%s' "$1" | jq -r '.params.type // empty' 2>/dev/null)
+      term=$(printf '%s' "$1" | jq -r '.params.terminal // empty' 2>/dev/null)
+      [ -n "$term" ] || return 0
+      case "$type" in
+        status) hc_emit_from_data "$term" "$(printf '%s' "$1" | jq -c '.params.data // {}')" ;;
+        finished | removed) hc_on_closed "$term" "$type" ;;
+        foreground) hc_on_foreground "$term" ;;
+      esac ;;
+  esac
+}
+
+hc_emit_from_data() { # pane, status-event data
+  entry=$(entry_for_pane "$1")
+  [ -n "$entry" ] || return 0
+  idf=$(printf '%s' "$1" | tr ':' '_')
+  [ "$(printf '%s' "$2" | jq -r '.reported // false')" = true ] && touch "$LAST_DIR/$idf.reported"
+  word=$(printf '%s' "$2" | jq -r 'if (.status|type) == "object" then (.status.state // empty) else empty end')
+  if [ -z "$word" ]; then
+    note_seen "$1" none || log "status $1: seen-status was not recorded"
+    printf '%s %s\n' none "$(now)" >"$LAST_DIR/$idf"
+    return 0
+  fi
+  hc_emit_word "$1" "$entry" "$word" "$(printf '%s' "$2" | jq -c '.status')"
+}
+
+hc_watch_once() {
+  fifo="$STATE_DIR/hc-events.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || return 1
+  # Scope filtering happens in the backend, before any foreign events are read.
+  # Unscoped operation retains legacy registry routing.
+  set -- events --json
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+    set -- "$@" --label "bac_scope=$BAC_ISOLATED_SCOPE"
+  fi
+  "$HC" "$@" >"$fifo" 2>>"$LOG" &
+  HC_EV_PID=$!
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    apply_hc_event "$line" || log "hc event apply failed"
+  done <"$fifo"
+  wait "$HC_EV_PID" 2>/dev/null || true
+  HC_EV_PID=""
+  rm -f "$fifo"
+}
+
+cmd_hc_watch() {
+  # Inherited SIGHUP ignore survives exec. $$ here is this process, not launch.
+  # Rebind the lock owner even if a parent exported its own pid.
+  trap '' HUP
+  BAC_LOCK_OWNER_PID=$$
+  export BAC_LOCK_OWNER_PID
+  BAC_CTX=hc-watch
+  SCREEN_BACKEND=hc
+  pidf="$STATE_DIR/hc-watch.pid"
+  if [ -f "$pidf" ]; then
+    old=$(cat "$pidf" 2>/dev/null || true)
+    if [ -n "${old:-}" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then exit 0; fi
+  fi
+  printf '%s\n' "$$" >"$pidf"
+  trap 'rm -f "$pidf" "$STATE_DIR/hc-events.fifo"; [ -n "${HC_EV_PID:-}" ] && kill "$HC_EV_PID" 2>/dev/null || true' EXIT
+  while :; do
+    hc_watch_once || log "hc watch stream ended"
+    if [ "${BAC_HC_WATCH_ONCE:-}" = 1 ]; then wait; exit 0; fi
+    sleep 2
+  done
+}
+
+ensure_hc_watch() {
+  pidf="$STATE_DIR/hc-watch.pid"
+  if [ -f "$pidf" ]; then
+    old=$(cat "$pidf" 2>/dev/null || true)
+    if [ -n "${old:-}" ] && kill -0 "$old" 2>/dev/null; then return 0; fi
+  fi
+  # New process. Drop the launcher's BAC_LOCK_OWNER_PID before exec: the
+  # script sets that variable only when it is empty, and the helper trusts it
+  # rather than the process that actually called it. cmd_hc_watch binds it to
+  # this process again. A live pid is not a delivered callback.
+  export BAC_STATE_DIR="$STATE_DIR" BAC_DATA_DIR="$DATA_DIR" BAC_CONFIG="$CONFIG_FILE"
+  self=$(bac_resolved)
+  (trap '' HUP; unset BAC_LOCK_OWNER_PID; exec "$self" hc-watch) </dev/null >/dev/null 2>&1 &
+}
+
+# wait_hc_ready <terminal> <kind> — 0 ready, 1 timeout, 3 dialog (WAIT_STATE).
+# A reported idle/done is enough for grok. Codex still has to show the composer, not a dialog.
+wait_hc_ready() {
+  pane="$1"; k="$2"; WAIT_STATE=""
+  limit=$(cfg_get startup_ready_timeout_sec); limit=${limit:-90}
+  t0=$(now); prev=""; stable=0
+  while [ $(($(now) - t0)) -lt "$limit" ]; do
+    js=$(hc_get_json "$pane" 2>/dev/null || printf '%s' "$EMPTY_OBJ")
+    word=$(printf '%s' "$js" | jq -r 'if (.status|type) == "object" then (.status.state // empty) else empty end' 2>/dev/null)
+    kindr=$(printf '%s' "$js" | jq -r 'if (.status|type) == "object" then (.status.kind // empty) else empty end' 2>/dev/null)
+    reported=$(printf '%s' "$js" | jq -r '.reported // false' 2>/dev/null)
+    if [ "$word" = blocked ] || [ "$word" = error ]; then
+      WAIT_STATE=${kindr:-$word}
+      [ "$word" = error ] && WAIT_STATE=error
+      log "hc startup blocked $pane: $WAIT_STATE"
+      return 3
+    fi
+    cur=""; ok=0
+    if [ "$k" = codex ]; then
+      cur=$(screen_bottom "$pane" 16)
+      cs=$(printf '%s\n' "$cur" | classify_text)
+      case "$cs" in
+        hooks_review | question | dialog) WAIT_STATE=$cs; log "hc startup dialog $pane: $cs"; return 3 ;;
+        fresh | ready) case "$word" in idle | done | "") ok=1 ;; esac ;;
+      esac
+    else
+      case "$word" in idle | done) ok=1 ;; esac
+    fi
+    if [ "$ok" = 1 ] && { [ "$k" != codex ] || [ -n "$cur" ]; } && [ "$cur" = "$prev" ]; then
+      stable=$((stable + 1))
+    else
+      stable=0
+    fi
+    need=2; [ "$reported" = true ] && need=1
+    [ "$stable" -ge "$need" ] && { log "hc input ready $pane after $(($(now) - t0))s"; return 0; }
+    prev="$cur"
+    sleep 1
+  done
+  log "hc input not confirmed ready $pane (status=${word:-})"
+  return 1
+}
+
+# hc_send_text <terminal> <kind> <text> — sets PROMPT_RESULT. Never passes --force (that answers dialogs).
+hc_send_text() {
+  pane="$1"; k="$2"; text="$3"; PROMPT_RESULT=""; attempt=0
+  if [ "$k" = codex ]; then
+    cs=$(screen_state "$pane")
+    case "$cs" in
+      hooks_review | question | dialog)
+        PROMPT_RESULT=$(jq -cn --arg s "$cs" '{error:{code:"agent_blocked", blocked_reason:$s, message:"the agent is waiting on a dialog; the text was NOT sent"}}')
+        return 2 ;;
+    esac
+  fi
+  word=$(hc_status_word "$pane")
+  if [ "$word" = blocked ] || [ "$word" = error ]; then
+    br=$(hc_status_kind "$pane")
+    [ "$word" = error ] && br=error
+    [ -n "$br" ] || br=$word
+    PROMPT_RESULT=$(jq -cn --arg s "$br" '{error:{code:"agent_blocked", blocked_reason:$s, message:"the agent is blocked; the text was NOT sent"}}')
+    return 2
+  fi
+  snippet=$(printf '%s' "$text" | head -n 1 | jq -Rr '.[0:16]' 2>/dev/null || true)
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    out=$("$HC" send --json "$pane" -- "$text" 2>>"$LOG") || true
+    errkind=$(printf '%s' "$out" | jq -r '.error.kind // empty' 2>/dev/null || true)
+    if [ "$errkind" = blocked ]; then
+      PROMPT_RESULT=$(jq -cn --arg m "$(printf '%s' "$out" | jq -r '.error.message // "blocked"')" \
+        '{error:{code:"agent_blocked", message:$m}}')
+      return 2
+    fi
+    started=$(printf '%s' "$out" | jq -r '.started // empty' 2>/dev/null || true)
+    if [ "$started" = true ]; then PROMPT_RESULT="$out"; return 0; fi
+    if [ -n "$snippet" ] && screen_bottom "$pane" 40 | grep -Fq "$snippet"; then
+      PROMPT_RESULT=$(jq -cn '{error:{code:"prompt_unconfirmed", message:"prompt text is on screen but the agent did not report a turn; inspect with bac read"}}')
+      return 1
+    fi
+    log "hc send attempt $attempt started=${started:-} "
+    sleep 1
+  done
+  PROMPT_RESULT=$(jq -cn '{error:{code:"prompt_not_delivered", message:"hc send did not start a turn after 3 attempts"}}')
+  return 1
+}
+
+# Git identity shared by a checkout and its linked worktrees (the common git dir).
+# A directory that is not a repo is its own key, so two unrelated folders do not match.
+repo_key() {
+  rk_d="$1"
+  [ -n "$rk_d" ] && [ -d "$rk_d" ] || return 1
+  rk_top=$(git -C "$rk_d" rev-parse --show-toplevel 2>/dev/null) || { printf '%s\n' "$rk_d"; return 0; }
+  rk_common=$(git -C "$rk_top" rev-parse --git-common-dir 2>/dev/null) || { printf '%s\n' "$rk_top"; return 0; }
+  case "$rk_common" in
+    /*) printf '%s\n' "$rk_common"; return 0 ;;
+  esac
+  rk_resolved=$(cd "$rk_top" && cd "$rk_common" && pwd -P) || true
+  if [ -n "$rk_resolved" ]; then printf '%s\n' "$rk_resolved"; else printf '%s\n' "$rk_top"; fi
+}
+
+# canon_path <dir> — physical directory path. A missing tail keeps the
+# physical ancestor, so a symlink prefix and a git toplevel compare equal.
+canon_path() {
+  cn_in=$1
+  [ -n "$cn_in" ] || return 1
+  if [ -d "$cn_in" ]; then
+    (cd "$cn_in" && pwd -P) && return 0
+    return 1
+  fi
+  cn_rest=
+  cn_cur=$cn_in
+  while [ ! -d "$cn_cur" ]; do
+    case "$cn_cur" in
+      /|.|"") break ;;
+    esac
+    cn_rest="/$(basename "$cn_cur")$cn_rest"
+    cn_next=$(dirname "$cn_cur")
+    [ "$cn_next" = "$cn_cur" ] && break
+    cn_cur=$cn_next
+  done
+  if [ -d "$cn_cur" ]; then
+    cn_base=$(cd "$cn_cur" && pwd -P) || return 1
+    printf '%s%s\n' "$cn_base" "$cn_rest"
+    return 0
+  fi
+  return 1
+}
+
+# paths_same <a> <b> — 0 when both exist and are the same directory.
+paths_same() {
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  [ "$1" = "$2" ] && return 0
+  ps_a=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+  ps_b=$(cd "$2" 2>/dev/null && pwd -P) || return 1
+  [ "$ps_a" = "$ps_b" ]
+}
+
+# cwd_place <dir> <repo> <basename>
+# 3: this launch dir is the repo's main checkout (the root, or a subdir of it).
+# 2: it is one of bac's worktrees of that repo ($WORKTREE_ROOT/<basename>-<task>).
+# 0: anything else, including another worktree of the same repo (a Herdr worktree)
+#    and a space folder, which is often stale.
+cwd_place() {
+  cp_dir="$1"; cp_repo="$2"; cp_base="$3"
+  [ -n "$cp_dir" ] && [ -d "$cp_dir" ] || { printf '0\n'; return 0; }
+  cp_top=$(git -C "$cp_dir" rev-parse --show-toplevel 2>/dev/null || true)
+  [ -n "$cp_top" ] || cp_top=$cp_dir
+  cp_top_real=$(canon_path "$cp_top" || true)
+  [ -n "$cp_top_real" ] && cp_top=$cp_top_real
+  if paths_same "$cp_top" "$cp_repo"; then printf '3\n'; return 0; fi
+  cp_wt=$(canon_path "$WORKTREE_ROOT" || true)
+  [ -n "$cp_wt" ] || cp_wt=$WORKTREE_ROOT
+  case "$cp_top" in
+    "$cp_wt/$cp_base"-*)
+      cp_a=$(repo_key "$cp_top" || true)
+      cp_b=$(repo_key "$cp_repo" || true)
+      if [ -n "$cp_a" ] && [ "$cp_a" = "$cp_b" ]; then printf '2\n'; return 0; fi
+      ;;
+  esac
+  printf '0\n'
+}
+
+# Local Herdr space ids are `sp` + hex. Reject anything that is not a single label token.
+valid_space_id() {
+  case "$1" in
+    ""|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  return 0
+}
+
+new_herdr_id() { # new_herdr_id <sp|tb>
+  nh_hex=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | tr 'A-F' 'a-f')
+  case "$nh_hex" in
+    *[!0-9a-f]*|"") nh_hex=$(printf '%s%s' "$(date +%s)" "$$" | tr -cd '0-9a-f') ;;
+  esac
+  nh_hex=$(printf '%.32s' "${nh_hex}00000000000000000000000000000000")
+  printf '%s%s\n' "$1" "$nh_hex"
+}
+new_space_id() { new_herdr_id sp; }
+new_tab_id() { new_herdr_id tb; }
+
+# pick_space_from_app <app-ls-json> <hc-ls-terminals-json> <repo> <basename>
+# Prints the best local space id, or nothing. The space's folder field is ignored
+# (Herdr leaves it stale). Score 3: a terminal was launched in the main checkout.
+# Score 2: a terminal was launched in a bac worktree of this repo. Score 1: the
+# display name is the repo directory and nothing was launched there. A higher
+# score wins. The same score prefers the space named after the repo, then the
+# one the app is showing. Another worktree of the same repo does not score.
+pick_space_from_app() {
+  pa_app="$1"; pa_terms="$2"; pa_repo="$3"; pa_base="$4"
+  pa_best=""; pa_score_best=0; pa_named_best=0; pa_active_best=0
+  pa_rows=$(mktemp) || return 0
+  printf '%s' "$pa_app" | jq -c '.spaces[]? | select((.machine // null) == null) | {id,name,active,terminals:[.tabs[]?.terminals[]?.terminal | select(. != null)]}' >"$pa_rows" 2>/dev/null || true
+  while IFS= read -r pa_row; do
+    [ -n "$pa_row" ] || continue
+    pa_id=$(printf '%s' "$pa_row" | jq -r '.id // empty' 2>/dev/null || true)
+    valid_space_id "$pa_id" || continue
+    pa_name=$(printf '%s' "$pa_row" | jq -r '.name // empty' 2>/dev/null || true)
+    pa_active=0
+    [ "$(printf '%s' "$pa_row" | jq -r '.active // false' 2>/dev/null || true)" = true ] && pa_active=1
+    pa_named=0
+    [ -n "$pa_base" ] && [ "$pa_name" = "$pa_base" ] && pa_named=1
+    pa_score=0
+    pa_trows=$(mktemp) || continue
+    printf '%s' "$pa_row" | jq -r '.terminals[]?' >"$pa_trows" 2>/dev/null || true
+    while IFS= read -r pa_addr; do
+      [ -n "$pa_addr" ] || continue
+      pa_cwd=$(printf '%s' "$pa_terms" | jq -r --arg a "$pa_addr" '.[] | select(.address == $a) | .cwd // empty' 2>/dev/null | head -n 1)
+      pa_here=$(cwd_place "$pa_cwd" "$pa_repo" "$pa_base")
+      [ "$pa_here" -gt "$pa_score" ] && pa_score=$pa_here
+    done <"$pa_trows"
+    rm -f "$pa_trows"
+    if [ "$pa_score" -eq 0 ] && [ "$pa_named" = 1 ]; then pa_score=1; fi
+    pa_take=0
+    if [ "$pa_score" -gt "$pa_score_best" ]; then pa_take=1; fi
+    if [ "$pa_score" -eq "$pa_score_best" ] && [ "$pa_score" -gt 0 ]; then
+      if [ "$pa_named" = 1 ] && [ "$pa_named_best" -eq 0 ]; then pa_take=1; fi
+      if [ "$pa_named" = "$pa_named_best" ] && [ "$pa_active" = 1 ] && [ "$pa_active_best" -eq 0 ]; then pa_take=1; fi
+    fi
+    if [ "$pa_take" = 1 ]; then
+      pa_score_best=$pa_score
+      pa_best=$pa_id
+      pa_named_best=$pa_named
+      pa_active_best=$pa_active
+    fi
+  done <"$pa_rows"
+  rm -f "$pa_rows"
+  [ "$pa_score_best" -gt 0 ] && printf '%s\n' "$pa_best"
+}
+
+# pick_space_from_terminals <hc-ls-terminals-json> <repo> <basename>
+# The app window is not answering. A terminal already labeled herdr.space and
+# launched in the main checkout (or a bac worktree) tells us the space id.
+# hc ls JSON omits labels; hc get has them. A different worktree is skipped.
+pick_space_from_terminals() {
+  pt_terms="$1"; pt_repo="$2"; pt_base="$3"
+  pt_rows=$(mktemp) || return 0
+  pt_found=""; pt_best=0
+  printf '%s' "$pt_terms" | jq -r '.[]? | select(.address != null and (.address | contains("/") | not)) | [(.address|tostring), (.cwd // "")] | @tsv' >"$pt_rows" 2>/dev/null || true
+  while IFS=$(printf '\t') read -r pt_addr pt_cwd; do
+    [ -n "$pt_addr" ] || continue
+    pt_here=$(cwd_place "$pt_cwd" "$pt_repo" "$pt_base")
+    [ "$pt_here" -gt "$pt_best" ] || continue
+    pt_js=$(hc_get_json "$pt_addr" || true)
+    pt_sp=$(printf '%s' "$pt_js" | jq -r '.labels["herdr.space"] // empty' 2>/dev/null || true)
+    if valid_space_id "$pt_sp"; then pt_found=$pt_sp; pt_best=$pt_here; fi
+  done <"$pt_rows"
+  rm -f "$pt_rows"
+  [ -n "$pt_found" ] && printf '%s\n' "$pt_found"
+}
+
+# place_for_repo <dir>
+# Sets PLACE_SPACE, PLACE_CREATED (0 existing, 1 minted), PLACE_APP (1 if herdr-app ls answered).
+# Omitting herdr.tab is deliberate: the app then creates a tab instead of splitting one that exists.
+place_for_repo() {
+  PLACE_SPACE=""; PLACE_CREATED=0; PLACE_APP=0
+  # A scoped acceptance run must not enumerate anybody else's terminals or spaces.
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+    PLACE_SPACE=$(new_space_id)
+    PLACE_CREATED=1
+    return 0
+  fi
+  pl_dir="$1"; pl_base=""
+  if [ -n "$pl_dir" ] && [ -d "$pl_dir" ]; then
+    pl_base=$(basename "$pl_dir")
+  fi
+  pl_terms=$("$HC" ls --json 2>/dev/null | jq -c '.terminals // []' 2>/dev/null || true)
+  [ -n "$pl_terms" ] || pl_terms='[]'
+  pl_app=""
+  if have_cmd "$HERDR_APP"; then
+    pl_app=$("$HERDR_APP" ls 2>/dev/null || true)
+    if printf '%s' "$pl_app" | jq -e '.spaces | type == "array"' >/dev/null 2>&1; then
+      PLACE_APP=1
+    else
+      pl_app=""
+    fi
+  fi
+  if [ -n "$pl_dir" ] && [ -d "$pl_dir" ] && [ "$PLACE_APP" = 1 ]; then
+    PLACE_SPACE=$(pick_space_from_app "$pl_app" "$pl_terms" "$pl_dir" "$pl_base" || true)
+  fi
+  if [ -z "$PLACE_SPACE" ] && [ -n "$pl_dir" ] && [ -d "$pl_dir" ]; then
+    PLACE_SPACE=$(pick_space_from_terminals "$pl_terms" "$pl_dir" "$pl_base" || true)
+  fi
+  if [ -z "$PLACE_SPACE" ] || ! valid_space_id "$PLACE_SPACE"; then
+    PLACE_SPACE=$(new_space_id)
+    PLACE_CREATED=1
+  fi
+  log "herdr place space=$PLACE_SPACE created=$PLACE_CREATED app=$PLACE_APP"
+}
+
+# Names only a space or tab this launch minted. A user's existing tab is left alone;
+# the terminal there keeps its hc name (gb-<task> on a launch, the program's name on handover).
+# Herdr shows the tab title in the tab bar. hc --name cannot hold "bac · …".
+name_created_place() { # name_created_place <repo-dir> <task-id>
+  [ -z "${BAC_ISOLATED_SCOPE:-}" ] || return 0
+  [ "${PLACE_CREATED:-0}" = 1 ] || [ "${PLACE_TAB_CREATED:-0}" = 1 ] || return 0
+  if [ "${PLACE_APP:-0}" != 1 ] && have_cmd "$HERDR_APP"; then
+    rn_probe=$("$HERDR_APP" ls 2>/dev/null || true)
+    printf '%s' "$rn_probe" | jq -e '.spaces | type == "array"' >/dev/null 2>&1 && PLACE_APP=1
+  fi
+  [ "${PLACE_APP:-0}" = 1 ] || return 0
+  have_cmd "$HERDR_APP" || return 0
+  rn_want_space=0; rn_want_tab=0; rn_space_ok=1; rn_tab_ok=1
+  if [ "${PLACE_CREATED:-0}" = 1 ]; then
+    rn_base=$(basename "$1")
+    case "$rn_base" in ""|.|..) ;; *)
+      rn_want_space=1; rn_space_ok=0
+      rn_space_args=$(jq -nc --arg id "$PLACE_SPACE" --arg name "$rn_base" '{id:$id,name:$name}')
+      ;;
+    esac
+  fi
+  if [ "${PLACE_TAB_CREATED:-0}" = 1 ] && valid_space_id "${PLACE_TAB:-}"; then
+    rn_want_tab=1; rn_tab_ok=0
+    rn_tab_args=$(jq -nc --arg id "$PLACE_TAB" --arg name "$(bac_visible_name "$2")" '{id:$id,name:$name}')
+  fi
+  [ "$rn_want_space" = 1 ] || [ "$rn_want_tab" = 1 ] || return 0
+  rn_i=0
+  while [ "$rn_i" -lt 10 ]; do
+    if [ "$rn_space_ok" = 0 ]; then
+      rn_out=$("$HERDR_APP" "do" space.rename "$rn_space_args" 2>>"$LOG") || true
+      printf '%s' "$rn_out" | jq -e 'type == "object" and (.error | not)' >/dev/null 2>&1 && rn_space_ok=1
+    fi
+    if [ "$rn_tab_ok" = 0 ]; then
+      rn_out=$("$HERDR_APP" "do" tab.rename "$rn_tab_args" 2>>"$LOG") || true
+      printf '%s' "$rn_out" | jq -e 'type == "object" and (.error | not)' >/dev/null 2>&1 && rn_tab_ok=1
+    fi
+    [ "$rn_space_ok" = 1 ] && [ "$rn_tab_ok" = 1 ] && { log "named herdr space=$PLACE_SPACE tab=$PLACE_TAB"; return 0; }
+    rn_i=$((rn_i + 1))
+    sleep 0.25
+  done
+  log "herdr name not applied space_ok=$rn_space_ok tab_ok=$rn_tab_ok"
+  return 0
+}
+
+launch_with_hc() {
+  name=$(agent_name_for "$tid")
+  ws=""
+  place_for_repo "$repo"
+  # A tab id the app does not know becomes a new tab. An existing tab id would split into it.
+  PLACE_TAB=$(new_tab_id); PLACE_TAB_CREATED=1
+  # --keep matches the app's own terminals (adoption turns keep on anyway).
+  # --name stays gb-<task> (hc allows only a-z 0-9 - _). The tab title is bac_visible_name.
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+    set -- --label "bac_scope=$BAC_ISOLATED_SCOPE" -- "$kind" "$@"
+  else
+    set -- -- "$kind" "$@"
+  fi
+  out=$("$HC" run --bg --json --name "$name" --cwd "$wt" --no-parent --no-notify --keep \
+    --label bac=managed --label "bac_task=$tid" \
+    --label "herdr.space=$PLACE_SPACE" --label "herdr.tab=$PLACE_TAB" \
+    "$@" 2>>"$LOG") || true
+  addr=$(printf '%s' "$out" | jq -r '.address // empty' 2>/dev/null || true)
+  if [ -z "$addr" ]; then
+    addr=$(printf '%s\n' "$out" | jq -Rr 'fromjson? | .address // empty' 2>/dev/null | tail -n 1)
+  fi
+  [ -n "$addr" ] || die agent_start_failed "$(printf '%s' "$out" | head -c 400)"
+  hsc=false; [ "$PLACE_CREATED" = 1 ] && hsc=true
+  htc=false; [ "$PLACE_TAB_CREATED" = 1 ] && htc=true
+  registry_update '.panes[$p] = {pane_id:$p, workspace_id:null, task_id:$task, agent_name:$n, kind:$k, repo:$r,
+      worktree:$wt, branch:$b, base_commit:$bc, origin:"launched", created_workspace:false, created_terminal:true,
+      backend:"hc", created_at:$t, last_status:null, armed:false, seen_status:"idle", seen_at:0,
+      herdr_space:(if $hs=="" then null else $hs end), created_herdr_space:$hsc,
+      herdr_tab:(if $ht=="" then null else $ht end), created_herdr_tab:$htc,
+      agent_args:$aa, owner:(if $o == "" then null else $o end), launching_until:$lu}' \
+    --arg o "$owner" --argjson lu "$(($(now) + 600))" --argjson aa "$args_json" \
+    --arg p "$addr" --arg task "$tid" --arg n "$name" --arg k "$kind" --arg r "$repo" --arg wt "$wt" \
+    --arg b "$branch" --arg bc "$base_commit" --arg t "$(iso_now)" \
+    --arg hs "$PLACE_SPACE" --argjson hsc "$hsc" --arg ht "$PLACE_TAB" --argjson htc "$htc" \
+    || die registry_error "registry write failed"
+  word=$(hc_status_word "$addr")
+  [ -n "$word" ] || word=none
+  note_seen "$addr" "$word" || log "launch $addr seen-status was not recorded"
+  printf '%s %s\n' "$word" "$(now)" >"$LAST_DIR/$(printf '%s' "$addr" | tr ':' '_')"
+  set_marker "$addr" "$tid"
+  name_created_place "$repo" "$tid"
+  ensure_hc_watch
+  settle=$(cfg_get startup_settle_sec); sleep "${settle:-4}"
+  wait_hc_ready "$addr" "$kind"; wrc=$?
+  if [ "$wrc" = 3 ]; then
+    launch_blocked "$addr" "$WAIT_STATE"
+    exit 0
+  fi
+  if [ "$wrc" != 0 ]; then
+    launch_blocked "$addr" prompt_not_submitted
+    exit 0
+  fi
+  arm_pane "$addr" || die registry_error "pane was not armed; the prompt was not sent and launch was not successful"
+  hc_send_text "$addr" "$kind" "$prompt"; prc=$?
+  if [ "$prc" = 2 ]; then
+    br=$(printf '%s' "${PROMPT_RESULT:-}" | jq -r '.error.blocked_reason // "agent_blocked"' 2>/dev/null)
+    launch_blocked "$addr" "${br:-agent_blocked}"
+    exit 0
+  fi
+  [ "$prc" = 0 ] || save_pending_prompt "$addr" "$prompt"
+  launch_finish "$addr" "$prc"
+}
+
+# ---------- plugin hooks (called by herdr) ----------
+cmd_hook() {
+  BAC_CTX=hook
+  ev="${HERDR_PLUGIN_EVENT:-}"
+  js="${HERDR_PLUGIN_EVENT_JSON:-}"
+  [ -n "$js" ] || exit 0
+  pane=$(printf '%s' "$js" | jq -r '.data.pane_id // empty' 2>/dev/null)
+  [ -n "$pane" ] || exit 0
+  entry=$(entry_for_pane "$pane")
+  [ -n "$entry" ] || exit 0 # not managed: ignore silently
+  case "$ev" in
+    pane.agent_status_changed)
+      st=$(printf '%s' "$js" | jq -r '.data.agent_status // empty')
+      raw="$st"
+      lastf="$LAST_DIR/$(printf '%s' "$pane" | tr ':' '_')"
+      # Launched panes stay unarmed until bac sends the first prompt, so agent startup
+      # (shell -> agent idle, possibly via working/unknown) never wakes Grok Bot.
+      if [ "$(printf '%s' "$entry" | jq -r 'if .armed == false then "no" else "yes" end')" = no ]; then
+        note_seen "$pane" "$st" || log "not armed $pane: seen-status was not recorded"
+        remember_status "$lastf" "$st"
+        log "not armed yet $pane $st"; exit 0
+      fi
+      case "$st" in
+        working | unknown | "") note_seen "$pane" "$st" || log "working $pane: seen-status was not recorded"; remember_status "$lastf" "$st"; exit 0 ;;
+      esac
+      reason=""
+      if [ "$(printf '%s' "$entry" | jq -r '.kind // empty')" = codex ] && [ "$st" != working ]; then
+        ss=$(screen_state "$pane")
+        case "$ss" in
+          hooks_review | question | dialog) st=blocked; reason="$ss" ;;
+          fresh)
+            lu=$(printf '%s' "$entry" | jq -r '.launching_until // 0')
+            if [ "$(now)" -lt "${lu:-0}" ]; then note_seen "$pane" "$raw" || log "fresh $pane: seen-status was not recorded"; remember_status "$lastf" "$raw"; log "fresh $pane while launching: ignored"; exit 0; fi
+            if [ "$(printf '%s' "$entry" | jq -r '.origin')" = launched ]; then st=blocked; reason=prompt_not_submitted; else st=idle; fi ;;
+        esac
+        [ -n "$reason" ] && log "reclassified $pane herdr=$(printf '%s' "$js" | jq -r '.data.agent_status') -> $st ($reason)"
+      fi
+      deliver_status "$pane" "$entry" "$raw" "$st" "$reason" || exit $?
+      ;;
+    pane.closed | pane.exited)
+      commit_notify_end "$pane" "$entry" pane_closed "$ev" || exit $?
+      ;;
+  esac
+  exit 0
+}
+
+ctx_pane() {
+  p="${HERDR_PANE_ID:-}"
+  if [ -n "${HERDR_PLUGIN_CONTEXT_JSON:-}" ]; then
+    c=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" | jq -r '.focused_pane_id // .pane_id // empty' 2>/dev/null)
+    [ -n "$c" ] && p="$c"
+  fi
+  printf '%s' "$p"
+}
+toast() { "$HERDR" notification show "$1" --body "$2" --sound none >/dev/null 2>&1 || true; }
+
+# ---------- handover / reclaim ----------
+# handover_insert_rc <rc> <pane> <locked-row>
+# 0 continues into labels and the handover webhook.
+# 6, 7, and 8 do not stamp and do not replace the row.
+# 7 prints the row captured under that same lock, not a later read.
+handover_insert_rc() {
+  case "$1" in
+    0) return 0 ;;
+    6) die_owner owner_mismatch "pane is owned by another caller" "" "$howner" ;;
+    8) die_owner owner_required "this task has an owner; pass --owner matching it" "" "" ;;
+    7)
+      [ -n "${3:-}" ] || die io "handover lock did not return the verified row"
+      printf '%s' "$3" | jq -c 'if type == "object" and (.pane_id | type) == "string" and .pane_id != "" then . + {already_managed:true} else error("not the locked row") end' \
+        || die io "handover could not emit the locked row"
+      return 7 ;;
+    *) die lock_unavailable "handover was not stored; the registry and generation were not changed and no webhook was sent" ;;
+  esac
+}
+# handover_emit_new <generation-and-row> <status> <note>
+# The first line is the generation from the insert commit. The rest is the
+# row object from that same commit, not a later registry read.
+handover_emit_new() {
+  # A quoted newline is a real newline. Command substitution would delete it:
+  # POSIX removes every trailing newline from $(...), so nl=$(printf '\n') is empty
+  # on dash and on bash 3.2, and ${1%%"$nl"*} then deletes the whole value.
+  nl='
+'
+  gen=${1%%"$nl"*}
+  row=${1#*"$nl"}
+  case "$gen" in ''|*[!0-9]*) die io "handover commit did not return a generation" ;; esac
+  e=$(printf '%s' "$row" | jq -c 'if type == "object" and (.pane_id | type) == "string" and .pane_id != "" and (.task_id | type) == "string" and .task_id != "" then . else error("not the committed row") end') \
+    || die io "handover commit did not return the locked row"
+  built=$(build_event handover "$2" "$e" "$(jq -cn --arg n "$3" '{note:(if $n=="" then null else $n end)}')") \
+    || die event_committed "handover is stored and generation is committed; the callback was not built. A retry sees the pane as already managed and will not send another handover event"
+  publish_built "$built" "$gen" \
+    || die event_committed "handover is stored and generation is committed; the callback was not started. A retry sees the pane as already managed and will not send another handover event"
+  printf '%s' "$e"
+}
+do_handover_hc() { # do_handover_hc <terminal> <note> <owner>
+  pane="$1"; note="$2"; howner="$3"
+  js=$(hc_get_json "$pane") || die pane_not_found "terminal $pane not found"
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+    scope=$(printf '%s' "$js" | jq -r '.labels.bac_scope // empty')
+    [ "$scope" = "$BAC_ISOLATED_SCOPE" ] || die usage "isolated handover requires a terminal created in this scope"
+  fi
+  addr=$(printf '%s' "$js" | jq -r '.address // empty' 2>/dev/null)
+  [ -n "$addr" ] || die pane_not_found "terminal $pane not found"
+  snap=$(paired_generation "$addr" present '.' --arg o "$howner" --arg p "$addr")
+  prc=$?
+  if [ "$prc" != 4 ]; then
+    handover_insert_rc "$prc" "$addr" "$snap" || return 0
+  fi
+  cwd=$(printf '%s' "$js" | jq -r '.cwd // empty')
+  name=$(printf '%s' "$js" | jq -r '.name // empty')
+  happ=$(printf '%s' "$js" | jq -r 'if (.status|type) == "object" then (.status.app // empty) else empty end')
+  case "$happ" in
+    "" | grok | codex) ;;
+    pi | antigravity) die_kind kind_unsupported "kind $happ is not implemented" "$happ" rejected ;;
+    *) die_kind kind_unsupported "kind $happ is unknown" "$happ" unknown ;;
+  esac
+  st=$(printf '%s' "$js" | jq -r 'if (.status|type) == "object" then (.status.state // empty) else empty end')
+  task="ho-$(printf '%s' "$addr" | tr -c 'A-Za-z0-9' '-' | sed 's/-*$//')-$(now)"
+  repo=""; [ -n "$cwd" ] && repo=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)
+  # Already in a space or tab: leave that one. A missing tab gets a new id (not a split into a user's tab).
+  ho_sp=$(printf '%s' "$js" | jq -r '.labels["herdr.space"] // empty' 2>/dev/null || true)
+  ho_tab=$(printf '%s' "$js" | jq -r '.labels["herdr.tab"] // empty' 2>/dev/null || true)
+  if valid_space_id "$ho_sp"; then
+    PLACE_SPACE=$ho_sp; PLACE_CREATED=0; PLACE_APP=0
+  else
+    ho_where="$repo"; [ -n "$ho_where" ] || ho_where="$cwd"
+    place_for_repo "$ho_where"
+  fi
+  if valid_space_id "$ho_tab"; then
+    PLACE_TAB=$ho_tab; PLACE_TAB_CREATED=0
+  else
+    PLACE_TAB=$(new_tab_id); PLACE_TAB_CREATED=1
+  fi
+  hsc=false; [ "${PLACE_CREATED:-0}" = 1 ] && hsc=true
+  htc=false; [ "${PLACE_TAB_CREATED:-0}" = 1 ] && htc=true
+  gen=$(paired_generation "$addr" insert '.panes[$p] = {pane_id:$p, workspace_id:null, task_id:$task, agent_name:(if $n=="" then null else $n end),
+      kind:(if $k=="" then null else $k end), repo:(if $r=="" then null else $r end), worktree:(if $r=="" then null else $r end),
+      cwd:$cwd, origin:"handover", note:(if $note=="" then null else $note end), created_at:$t,
+      last_status:(if $s=="" then null else $s end), created_workspace:false, created_terminal:false, backend:"hc",
+      herdr_space:(if $hs=="" then null else $hs end), created_herdr_space:$hsc,
+      herdr_tab:(if $ht=="" then null else $ht end), created_herdr_tab:$htc,
+      owner:(if $o=="" then null else $o end), armed:true,
+      seen_status:(if $s=="" then null else $s end), seen_at:$sn}' \
+    --arg o "$howner" --arg p "$addr" --arg task "$task" --arg n "$name" --arg k "$happ" --arg r "$repo" --arg cwd "$cwd" \
+    --arg note "$note" --arg t "$(iso_now)" --arg s "$st" --argjson sn "$(now)" --arg hs "$PLACE_SPACE" --argjson hsc "$hsc" \
+    --arg ht "$PLACE_TAB" --argjson htc "$htc")
+  handover_insert_rc $? "$addr" "$gen" || return 0
+  if valid_space_id "$ho_sp" && valid_space_id "$ho_tab"; then
+    "$HC" label "$addr" bac=managed "bac_task=$task" >/dev/null 2>&1 || log "hc label failed for $addr"
+  elif valid_space_id "$ho_sp"; then
+    "$HC" label "$addr" bac=managed "bac_task=$task" "herdr.tab=$PLACE_TAB" >/dev/null 2>&1 || log "hc label failed for $addr"
+  elif valid_space_id "$ho_tab"; then
+    "$HC" label "$addr" bac=managed "bac_task=$task" "herdr.space=$PLACE_SPACE" >/dev/null 2>&1 || log "hc label failed for $addr"
+  else
+    "$HC" label "$addr" bac=managed "bac_task=$task" "herdr.space=$PLACE_SPACE" "herdr.tab=$PLACE_TAB" >/dev/null 2>&1 || log "hc label failed for $addr"
+  fi
+  name_created_place "${repo:-$cwd}" "$task"
+  ensure_hc_watch
+  [ -n "$st" ] && printf '%s %s\n' "$st" "$(now)" >"$LAST_DIR/$(printf '%s' "$addr" | tr ':' '_')"
+  log "handover $addr task=$task backend=hc"
+  handover_emit_new "$gen" "$st" "$note"
+}
+
+do_handover() { # do_handover <pane> <note> [owner] -> prints entry
+  pane="$1"; note="$2"; howner="${3:-${BAC_OWNER:-}}"
+  [ -z "$howner" ] || valid_owner "$howner" || die usage "owner must match $OWNER_RE"
+  be="${HANDOVER_BACKEND:-}"
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+    case "$be" in ""|hc) be=hc ;; *) die usage "isolated handover requires hc" ;; esac
+  fi
+  if [ -z "$be" ]; then
+    case "$pane" in
+      *:*) be=herdr ;;
+      *) if have_cmd "$HC" && hc_get_json "$pane" >/dev/null 2>&1; then be=hc; else be=herdr; fi ;;
+    esac
+  fi
+  if [ "$be" = hc ]; then do_handover_hc "$pane" "$note" "$howner"; return; fi
+  info=$("$HERDR" pane get "$pane" 2>/dev/null) || die pane_not_found "pane $pane not found"
+  snap=$(paired_generation "$pane" present '.' --arg o "$howner" --arg p "$pane")
+  prc=$?
+  if [ "$prc" != 4 ]; then
+    handover_insert_rc "$prc" "$pane" "$snap" || return 0
+  fi
+  ag=$("$HERDR" agent get "$pane" 2>/dev/null | jq -c '.result.agent // empty')
+  ws=$(printf '%s' "$info" | jq -r '.result.pane.workspace_id')
+  cwd=$(printf '%s' "$info" | jq -r '.result.pane.foreground_cwd // .result.pane.cwd // empty')
+  kind=$(printf '%s' "${ag:-$EMPTY_OBJ}" | jq -r '.agent // empty')
+  case "$kind" in
+    "" | grok | codex) ;;
+    pi | antigravity) die_kind kind_unsupported "kind $kind is not implemented" "$kind" rejected ;;
+    *) die_kind kind_unsupported "kind $kind is unknown" "$kind" unknown ;;
+  esac
+  name=$(printf '%s' "${ag:-$EMPTY_OBJ}" | jq -r '.name // empty')
+  st=$(printf '%s' "${ag:-$EMPTY_OBJ}" | jq -r '.agent_status // empty')
+  task="ho-$(printf '%s' "$pane" | tr -c 'A-Za-z0-9' '-' | sed 's/-*$//' | tr 'A-Z' 'a-z')-$(now)"
+  if [ -n "$ag" ] && [ -z "$name" ]; then
+    name=$(agent_name_for "$task")
+    "$HERDR" agent rename "$pane" "$name" >/dev/null 2>&1 || name=""
+  fi
+  repo=""; [ -n "$cwd" ] && repo=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)
+  gen=$(paired_generation "$pane" insert '.panes[$p] = {pane_id:$p, workspace_id:$ws, task_id:$task, agent_name:(if $n=="" then null else $n end),
+      kind:(if $k=="" then null else $k end), repo:(if $r=="" then null else $r end), worktree:(if $r=="" then null else $r end),
+      cwd:$cwd, origin:"handover", note:(if $note=="" then null else $note end), created_at:$t, last_status:(if $s=="" then null else $s end),
+      created_workspace:false, backend:"herdr", owner:(if $o=="" then null else $o end),
+      seen_status:(if $s=="" then null else $s end), seen_at:$sn}' \
+    --arg o "$howner" --arg p "$pane" --arg ws "$ws" --arg task "$task" --arg n "$name" --arg k "$kind" --arg r "$repo" --arg cwd "$cwd" \
+    --arg note "$note" --arg t "$(iso_now)" --arg s "$st" --argjson sn "$(now)")
+  handover_insert_rc $? "$pane" "$gen" || return 0
+  "$HERDR" pane report-metadata "$pane" --source "$META_SOURCE" --display-agent "bac: $task" \
+    --token "bac=managed" --token "bac_task=$task" >/dev/null 2>&1 || log "marker set failed for $pane"
+  [ -n "$st" ] && printf '%s %s\n' "$st" "$(now)" >"$LAST_DIR/$(printf '%s' "$pane" | tr ':' '_')"
+  log "handover $pane task=$task"
+  handover_emit_new "$gen" "$st" "$note"
+}
+do_reclaim() { # do_reclaim <pane> <event>
+  e=$(entry_for_pane "$1")
+  [ -n "$e" ] || return 4
+  be=$(entry_backend "$e")
+  commit_notify_end "$1" "$e" "$2" "$2"
+  rc=$?
+  if [ "$rc" = 0 ] || [ "$rc" = 5 ]; then
+    # The registry row is already gone, so clear_marker can no longer see backend=hc.
+    if [ "$be" = hc ]; then
+      "$HC" label "$1" bac= bac_task= grokbot= gbb_task= >/dev/null 2>&1 || true
+    else
+      clear_marker "$1"
+    fi
+  fi
+  [ "$rc" = 0 ] || return "$rc"
+  log "$2 $1"
+  printf '%s' "$e"
+}
+
+cmd_action() {
+  BAC_CTX=action
+  a="${1:-}"; pane=$(ctx_pane)
+  [ -n "$pane" ] || { toast "Grok Bot" "No focused pane"; die no_pane "no focused pane in context"; }
+  case "$a" in
+    handover)
+      e=$(do_handover "$pane" "${BAC_NOTE:-}")
+      printf '%s' "$e" | jq -e '.ok == false' >/dev/null 2>&1 && { toast "Grok Bot" "handover failed"; printf '%s\n' "$e"; exit 1; }
+      toast "🤖 Handed to Grok Bot" "$pane → $(printf '%s' "$e" | jq -r '.task_id // .entry.task_id')"
+      printf '%s' "$e" | jq -c 'if .already_managed == true then {ok:true,action:"handover",already_managed:true,entry:(del(.already_managed))} else {ok:true,action:"handover",already_managed:false,entry:.} end' ;;
+    reclaim)
+      e=$(entry_for_pane "$pane")
+      if [ -z "$e" ]; then toast "Grok Bot" "$pane is not managed"; die not_managed "$pane not managed"; fi
+      if [ "$(printf '%s' "$e" | jq -r .origin)" != "handover" ]; then
+        # Launched panes can also be reclaimed: the user takes over, bac will not close it.
+        :
+      fi
+      e=$(do_reclaim "$pane" reclaim)
+      finish_commit_rc $? "reclaim"
+      toast "Reclaimed from Grok Bot" "$pane"
+      jq -cn --argjson e "$e" '{ok:true,action:"reclaim",entry:$e}' ;;
+    *) die usage "action handover|reclaim" ;;
+  esac
+}
+
+# ---------- launch ----------
+repo_allowed() {
+  list=$(cfg_list allowed_repos)
+  [ -n "$list" ] || return 0
+  printf '%s\n' "$list" | while IFS= read -r r; do
+    r=$(expand_home "$r"); r=$(abspath "$r" || printf '%s' "$r")
+    case "$1/" in "$r"/*) echo yes; break ;; esac
+  done | grep -q yes
+}
+
+arm_pane() { # arm_pane <pane>: from now on status changes produce webhooks. Non-zero: not armed.
+  registry_update 'if .panes[$p] then .panes[$p].armed = true else error("missing") end' --arg p "$1"
+}
+
+# screen_tail <pane> [lines] — last non-blank lines of the visible screen.
+screen_tail() {
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then
+    "$HC" read "$1" --lines 40 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n "${2:-8}"
+    return
+  fi
+  "$HERDR" pane read "$1" --source visible --lines 60 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n "${2:-8}"
+}
+agent_status_of() { "$HERDR" agent get "$1" 2>/dev/null | jq -r '.result.agent.agent_status // empty'; }
+# Codex's TUI shows "• Working (Ns • esc to interrupt)" while a turn runs; herdr's status can lag behind it.
+screen_busy() { screen_tail "$1" 12 | grep -E -q 'esc to interrupt|Working \('; }
+
+# wait_input_ready <pane> <kind> — after `herdr agent start` reports ready, codex can still be loading
+# (animated splash, MCP/plugin startup) and silently drops typed input, or it can open a startup dialog
+# (e.g. "Hooks need review") whose numbered options would swallow typed text. Wait until the agent is
+# idle/done, the screen has stopped changing, and (codex) the main composer + footer are drawn with no dialog.
+# Bounded by startup_ready_timeout_sec (default 90). Returns 0 ready, 1 timeout, 3 a dialog needs an
+# answer (WAIT_STATE holds hooks_review|question|dialog).
+wait_input_ready() {
+  pane="$1"; k="$2"; WAIT_STATE=""
+  limit=$(cfg_get startup_ready_timeout_sec); limit=${limit:-90}
+  need_stable=2
+  # Codex shows the hooks review dialog a few seconds after the composer when project/user hooks exist.
+  if [ "$k" = codex ] && { [ -f "${WAIT_CWD:-/nonexistent}/.codex/hooks.json" ] || [ -f "$HOME/.codex/hooks.json" ]; }; then need_stable=4; fi
+  t0=$(now); prev=""; stable=0; dstable=0
+  while [ $(($(now) - t0)) -lt "$limit" ]; do
+    st=$(agent_status_of "$pane")
+    cur=$(screen_bottom "$pane" 16)
+    ok=1
+    case "$st" in idle | done | blocked) ;; *) ok=0 ;; esac
+    if [ "$k" = codex ]; then
+      cs=$(printf '%s\n' "$cur" | classify_text)
+      case "$cs" in
+        hooks_review | question | dialog)
+          if [ "$cur" = "$prev" ]; then dstable=$((dstable + 1)); else dstable=0; fi
+          if [ "$dstable" -ge 1 ]; then WAIT_STATE="$cs"; log "startup dialog $pane: $cs"; return 3; fi
+          ok=0 ;;
+        fresh | ready) ;;
+        *) ok=0 ;;
+      esac
+      [ "$st" = blocked ] && ok=0
+    else
+      [ "$st" = blocked ] && ok=0
+    fi
+    if [ "$ok" = 1 ] && [ -n "$cur" ] && [ "$cur" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi
+    [ "$stable" -ge "$need_stable" ] && { log "input ready $pane after $(($(now) - t0))s"; return 0; }
+    prev="$cur"; sleep 1
+  done
+  log "input not confirmed ready $pane after ${limit}s (status=$st)"
+  return 1
+}
+
+# verify_submitted <agent> <pane> <snippet> — codex: after herdr accepted a prompt, confirm the turn really
+# started. 0 yes, 1 no sign of it, 2 a dialog is showing instead (VERIFY_STATE). Presses Enter once if the
+# text is still sitting in the composer (the last "›" line), never re-types it.
+verify_submitted() {
+  vn="$1"; vp="$2"; vs="$3"; VERIFY_STATE=""; entered=0; k=0
+  while [ "$k" -lt 10 ]; do
+    if screen_busy "$vp"; then return 0; fi
+    cs=$(screen_state "$vp")
+    case "$cs" in
+      hooks_review | dialog) VERIFY_STATE="$cs"; return 2 ;;
+      question) return 0 ;; # the turn ran and asked something
+    esac
+    case "$(agent_status_of "$vn")" in working) return 0 ;; esac
+    if [ -n "$vs" ]; then
+      composer=$(screen_bottom "$vp" 16 | grep '^›' | tail -n 1)
+      if printf '%s' "$composer" | grep -Fq "$vs"; then
+        if [ "$entered" = 0 ]; then
+          log "verify: prompt still in composer $vp, pressing enter"
+          "$HERDR" agent send-keys "$vn" enter >/dev/null 2>&1; entered=1
+        fi
+      elif screen_tail "$vp" 60 | grep -Fq "$vs"; then
+        return 0 # echoed into the transcript above the composer
+      fi
+    elif [ "$cs" = ready ]; then
+      return 0
+    fi
+    k=$((k + 1)); sleep 1
+  done
+  log "verify: no sign of the turn on $vp"
+  return 1
+}
+
+# prompt_with_retry <agent-name> <pane> <text> -> sets PROMPT_RESULT (always a JSON document), returns
+# 0 delivered, 1 failed, 2 agent blocked. Never re-types text that is already in the composer or transcript,
+# so a slow status signal cannot cause the same prompt to be submitted twice.
+prompt_with_retry() {
+  n="$1"; pp="$2"; text="$3"; attempt=0
+  PROMPT_RESULT=""; last_code=""
+  # Character-safe snippet (jq slices code points; `cut -c` on macOS slices bytes and breaks CJK text).
+  snippet=$(printf '%s' "$text" | head -n 1 | jq -Rr '.[0:16]' 2>/dev/null)
+  while [ "$attempt" -lt 4 ]; do
+    if [ "${BAC_PROMPT_KIND:-}" = codex ]; then
+      cs=$(screen_state "$pp")
+      case "$cs" in hooks_review | question | dialog)
+        PROMPT_RESULT=$(jq -cn --arg s "$cs" '{error:{code:"agent_blocked", blocked_reason:$s, message:"the agent is waiting on a dialog; the text was NOT sent"}}')
+        return 2 ;;
+      esac
+    fi
+    attempt=$((attempt + 1))
+    out=$("$HERDR" agent prompt "$n" "$text" --wait --until working --until blocked --until "done" --timeout 30000 2>&1)
+    if printf '%s' "$out" | jq -e '.result' >/dev/null 2>&1; then
+      PROMPT_RESULT="$out"
+      if [ "${BAC_PROMPT_KIND:-}" = codex ]; then
+        verify_submitted "$n" "$pp" "$snippet"; vrc=$?
+        [ "$vrc" = 0 ] && return 0
+        if [ "$vrc" = 2 ]; then
+          PROMPT_RESULT=$(jq -cn --arg s "$VERIFY_STATE" '{error:{code:"agent_blocked", blocked_reason:$s, message:"the agent opened a dialog instead of starting the turn; inspect with bac read and answer with bac answer"}}')
+          return 2
+        fi
+        PROMPT_RESULT=$(jq -cn '{error:{code:"prompt_unconfirmed", message:"herdr accepted the prompt but Codex shows no sign of the turn; inspect with bac read"}}')
+        return 1
+      fi
+      return 0
+    fi
+    code=$(printf '%s' "$out" | jq -r '.error.code // "unparsed_error"' 2>/dev/null); code=${code:-unparsed_error}
+    last_code="$code"
+    log "prompt attempt $attempt failed: $code"
+    case "$code" in
+      agent_prompt_stalled | timeout)
+        # Herdr may simply not have seen "working" yet; give it a moment before deciding.
+        i=0
+        while [ "$i" -lt 6 ]; do
+          st=$(agent_status_of "$n")
+          case "$st" in working | blocked) PROMPT_RESULT=$("$HERDR" agent get "$n" 2>&1); return 0 ;; esac
+          if screen_busy "$pp"; then PROMPT_RESULT=$("$HERDR" agent get "$n" 2>&1); log "prompt delivered (screen busy) $pp"; return 0; fi
+          i=$((i + 1)); sleep 1
+        done
+        if [ -n "$snippet" ] && screen_tail "$pp" 40 | grep -F -q "$snippet"; then
+          # Text is on screen: either sitting in the composer (Enter was dropped) or already submitted.
+          if screen_tail "$pp" 8 | grep -F -q "$snippet"; then
+            log "prompt text in composer $pp: pressing enter"
+            "$HERDR" agent send-keys "$n" enter >/dev/null 2>&1
+          fi
+          j=0
+          while [ "$j" -lt 8 ]; do
+            sleep 1; j=$((j + 1))
+            st=$(agent_status_of "$n")
+            case "$st" in working | blocked) PROMPT_RESULT=$("$HERDR" agent get "$n" 2>&1); return 0 ;; esac
+            if screen_busy "$pp"; then PROMPT_RESULT=$("$HERDR" agent get "$n" 2>&1); return 0; fi
+          done
+          # On screen but no sign of work: do not re-type (would duplicate); report instead.
+          PROMPT_RESULT=$(jq -cn --arg c "$code" '{error:{code:"prompt_unconfirmed", message:"prompt text is on screen but the agent did not start working; inspect with bac read", last_herdr_error:$c}}')
+          return 1
+        fi
+        # Nothing on screen: input was dropped (agent still loading). Wait for the composer and retry.
+        wait_input_ready "$pp" "${BAC_PROMPT_KIND:-}" || sleep 3 ;;
+      agent_blocked) PROMPT_RESULT="$out"; return 2 ;;
+      *) PROMPT_RESULT="$out"; return 1 ;;
+    esac
+  done
+  PROMPT_RESULT=$(jq -cn --arg c "$last_code" --argjson a "$attempt" '{error:{code:"prompt_not_delivered", message:"agent did not accept the prompt after \($a) attempts", last_herdr_error:$c}}')
+  return 1
+}
+
+cmd_launch() {
+  repo=""; kind=""; kind_set=0; task=""; wt_branch=""; prompt=""; pfile=""; no_wt=0; base=""; explicit_args=0; owner="${BAC_OWNER:-}"; flag_backend=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) repo="$2"; shift 2 ;;
+      --kind) kind="$2"; kind_set=1; shift 2 ;;
+      --task) task="$2"; shift 2 ;;
+      --worktree) wt_branch="$2"; shift 2 ;;
+      --no-worktree) no_wt=1; shift ;;
+      --base) base="$2"; shift 2 ;;
+      --prompt) prompt="$2"; shift 2 ;;
+      --prompt-file) pfile="$2"; shift 2 ;;
+      --owner) owner="$2"; shift 2 ;;
+      --backend) flag_backend="$2"; shift 2 ;;
+      --) shift; explicit_args=1; break ;; # rest of "$@" = agent args, passed through verbatim
+      *) die usage "unknown launch option $1" ;;
+    esac
+  done
+  need jq; need git
+  [ -n "$repo" ] && [ -n "$task" ] || die usage "bac launch --repo <path> --kind grok|codex --task <id> [--worktree <branch>|--no-worktree] [--backend auto|herdr|hc] (--prompt <text>|--prompt-file <f>)"
+  [ "$kind_set" = 1 ] || die kind_required "--kind is required (codex or grok)"
+  case "$kind" in
+    grok | codex) ;;
+    pi | antigravity) die_kind kind_unsupported "kind $kind is not implemented" "$kind" rejected ;;
+    *) die_kind kind_unsupported "kind $kind is unknown" "$kind" unknown ;;
+  esac
+  resolve_launch_backend "$flag_backend"
+  if [ "$LAUNCH_BACKEND" = hc ]; then need "$HC"; SCREEN_BACKEND=hc; else need "$HERDR"; fi
+  if [ -n "${BAC_ISOLATED_SCOPE:-}" ] && [ "$LAUNCH_BACKEND" != hc ]; then
+    die usage "BAC_ISOLATED_SCOPE requires the hc backend"
+  fi
+  [ -z "$owner" ] || valid_owner "$owner" || die usage "--owner/BAC_OWNER must match $OWNER_RE"
+  [ "$explicit_args" = 1 ] || set -- # drop anything left over; only args after -- are agent args
+  if [ "$explicit_args" = 0 ]; then
+    # Per-kind defaults from config (codex_args / grok_args). An explicit `--` (even empty) overrides them.
+    defaults=$(cfg_array "${kind}_args") || die config_error "${kind}_args in $CONFIG_FILE must be a single-line array of double-quoted strings"
+    if [ -n "$defaults" ]; then
+      while IFS= read -r a; do set -- "$@" "$a"; done <<EOF
+$defaults
+EOF
+    fi
+  fi
+  args_json=$(jq -cn '$ARGS.positional' --args -- "$@")
+  [ -n "$pfile" ] && { [ -f "$pfile" ] || die usage "prompt file not found"; prompt=$(cat "$pfile"); }
+  [ -n "$prompt" ] || die usage "prompt required"
+  tid=$(sanitize_id "$task"); [ -n "$tid" ] || die usage "bad task id"
+  [ -z "$(resolve "$tid")" ] || die task_exists "task $tid already managed"
+  repo=$(abspath "$(expand_home "$repo")") || die usage "repo not found"
+  top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die not_git "$repo is not a git repo"
+  repo="$top"
+  repo_allowed "$repo" || die repo_not_allowed "$repo is not in allowed_repos ($CONFIG_FILE)"
+
+  if [ "$no_wt" = 1 ]; then
+    wt="$repo"; branch=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
+  else
+    branch="${wt_branch:-bac/$tid}"
+    wt="$WORKTREE_ROOT/$(basename "$repo")-$tid"
+    mkdir -p "$WORKTREE_ROOT"
+    if [ -e "$wt" ]; then die worktree_exists "$wt already exists"; fi
+    if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+      gout=$(git -C "$repo" worktree add "$wt" "$branch" 2>&1) || die worktree_failed "$(printf '%s' "$gout" | head -c 300)"
+    else
+      gout=$(git -C "$repo" worktree add -b "$branch" "$wt" ${base:+"$base"} 2>&1) || die worktree_failed "$(printf '%s' "$gout" | head -c 300)"
+    fi
+  fi
+  base_commit=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+
+  if [ "$LAUNCH_BACKEND" = hc ]; then
+    launch_with_hc "$@"
+    return
+  fi
+
+  ws_out=$("$HERDR" workspace create --cwd "$wt" --label "🤖 $tid" --no-focus 2>&1)
+  pane=$(printf '%s' "$ws_out" | jq -r '.result.root_pane.pane_id // empty' 2>/dev/null)
+  ws=$(printf '%s' "$ws_out" | jq -r '.result.workspace.workspace_id // empty' 2>/dev/null)
+  [ -n "$pane" ] || die workspace_failed "$(printf '%s' "$ws_out" | head -c 300)"
+  name=$(agent_name_for "$tid")
+
+  # Register before start so status hooks for this pane are tracked from the first event.
+  registry_update '.panes[$p] = {pane_id:$p, workspace_id:$ws, task_id:$task, agent_name:$n, kind:$k, repo:$r,
+      worktree:$wt, branch:$b, base_commit:$bc, origin:"launched", created_workspace:true, backend:"herdr", created_at:$t,       last_status:null, armed:false, seen_status:"idle", seen_at:0,
+      agent_args:$aa, owner:(if $o == "" then null else $o end), launching_until:$lu}' \
+    --arg o "$owner" --argjson lu "$(($(now) + 600))" --argjson aa "$args_json" --arg p "$pane" --arg ws "$ws" --arg task "$tid" --arg n "$name" --arg k "$kind" --arg r "$repo" --arg wt "$wt" \
+    --arg b "$branch" --arg bc "$base_commit" --arg t "$(iso_now)" || die registry_error "registry write failed"
+  # Treat the startup idle as already seen so launch does not wake Grok Bot.
+  printf 'idle 0\n' >"$LAST_DIR/$(printf '%s' "$pane" | tr ':' '_')"
+  set_marker "$pane" "$tid"
+
+  sleep 1 # let the shell print its prompt
+  attempt=0; started=""
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    # Each agent arg stays one argv word ("$@"); `${1+--}` adds the separator only when there are args.
+    out=$("$HERDR" agent start "$name" --kind "$kind" --pane "$pane" --timeout 60000 ${1+--} "$@" 2>&1)
+    if printf '%s' "$out" | jq -e '.result.agent' >/dev/null 2>&1; then started=1; break; fi
+    code=$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null)
+    log "agent start attempt $attempt: $code"
+    if [ "$code" = agent_not_ready ]; then
+      # Startup dialog (e.g. codex directory trust). Report it; Grok Bot decides via bac read/keys.
+      started=blocked; break
+    fi
+    sleep 3
+  done
+  [ -n "$started" ] || die agent_start_failed "$(printf '%s' "$out" | head -c 300)"
+  if [ "$started" = blocked ]; then
+    launch_blocked "$pane" startup_dialog
+    exit 0
+  fi
+
+  settle=$(cfg_get startup_settle_sec); sleep "${settle:-4}"
+  WAIT_CWD="$wt" wait_input_ready "$pane" "$kind"; wrc=$?
+  if [ "$wrc" = 3 ]; then
+    launch_blocked "$pane" "$WAIT_STATE"
+    exit 0
+  fi
+  if [ "$wrc" != 0 ]; then
+    launch_blocked "$pane" prompt_not_submitted
+    exit 0
+  fi
+  # Never opt in to the Grok "Help improve Grok" data-sharing banner; it is left untouched.
+  arm_pane "$pane" || die registry_error "pane was not armed; the prompt was not sent and launch was not successful"
+  BAC_PROMPT_KIND="$kind" prompt_with_retry "$name" "$pane" "$prompt"; prc=$?
+  if [ "$prc" = 2 ]; then
+    br=$(printf '%s' "${PROMPT_RESULT:-}" | jq -r '.error.blocked_reason // "agent_blocked"' 2>/dev/null)
+    launch_blocked "$pane" "${br:-agent_blocked}"
+    exit 0
+  fi
+  [ "$prc" = 0 ] || save_pending_prompt "$pane" "$prompt"
+  launch_finish "$pane" "$prc"
+}
+
+# launch_finish <pane> <prc> — clear the launching window and print the launch result.
+launch_finish() {
+  ml=""; [ "$kind" = codex ] && ml=$(codex_model_line "$1")
+  registry_update 'if .panes[$p] then (.panes[$p] |= (del(.launching_until) + (if $m == "" then {} else {agent_model:$m} end))) else . end' \
+    --arg p "$1" --arg m "$ml"
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then
+    ag=$(hc_agent_compat "$1")
+  else
+    ag=$("$HERDR" agent get "$name" 2>/dev/null | jq -c '.result.agent // {}')
+  fi
+  pend=false; [ -f "$(pending_file "$1")" ] && pend=true
+  be=herdr; [ "${SCREEN_BACKEND:-}" = hc ] && be=hc
+  hs="${PLACE_SPACE:-}"; hsc=false; [ "${PLACE_CREATED:-0}" = 1 ] && hsc=true
+  ht="${PLACE_TAB:-}"; htc=false; [ "${PLACE_TAB_CREATED:-0}" = 1 ] && htc=true
+  mj=$(model_json "$ml"); qj=$(quota_json)
+  psrc=herdr.root_pane.pane_id; [ "$be" = hc ] && psrc=hc.address
+  jq -cn --argjson ag "${ag:-$EMPTY_OBJ}" --arg p "$1" --arg ws "${ws:-}" --arg task "$tid" --arg n "$name" --arg wt "$wt" \
+    --arg b "$branch" --arg k "$kind" --argjson prc "$2" --arg pr "$(printf '%s' "${PROMPT_RESULT:-}" | head -c 2000)" --argjson aa "$args_json" \
+    --arg o "$owner" --arg ml "$ml" --argjson pend "$pend" --arg be "$be" --arg hs "$hs" --argjson hsc "$hsc" \
+    --arg ht "$ht" --argjson htc "$htc" --arg psrc "$psrc" --argjson model "$mj" --argjson quota "$qj" '
+    {ok:($prc==0), task_id:$task, pane_id:$p, pane_id_source:$psrc, workspace_id:(if $ws == "" then null else $ws end), agent_name:$n, kind:$k,
+     backend:$be, model:$model, quota:$quota,
+     agent_args:$aa, worktree:$wt, branch:$b,
+     owner:(if $o == "" then null else $o end), agent_model:(if $ml == "" then null else $ml end),
+     status:$ag.agent_status, session_id:($ag.agent_session.value // null), prompt_pending:$pend,
+     prompt_error:(if $prc==0 then null else ($pr | (try (fromjson | .error // .) catch .[0:300])) end)}
+    + (if $be == "hc" then {herdr_space:(if $hs == "" then null else $hs end), created_herdr_space:$hsc,
+        herdr_tab:(if $ht == "" then null else $ht end), created_herdr_tab:$htc} else {} end)'
+}
+
+# launch_blocked <pane> <reason> — the agent opened a startup dialog before the first prompt: keep the
+# prompt (sent later by `bac answer` / `bac send --pending`), arm the pane, emit a blocked event, report.
+launch_blocked() {
+  save_pending_prompt "$1" "$prompt"
+  callback_started=false
+  gen=$(paired_generation "$1" require \
+    'if .panes[$p] then (.panes[$p] |= (del(.launching_until) + {armed:true, last_status:"blocked", blocked_reason:$r, seen_status:"blocked", seen_at:$sn})) else . end' \
+    --arg p "$1" --arg r "$2" --argjson sn "$(now)")
+  rc=$?
+  if [ "$rc" = 0 ]; then
+    e=$(entry_for_pane "$1")
+    built=$(build_event agent_status blocked "$e" "$(jq -cn --arg r "$2" '{blocked_reason:$r, prompt_pending:true}')") || rc=5
+    if [ "$rc" = 0 ]; then
+      publish_built "$built" "$gen" || rc=5
+    fi
+    if [ "$rc" = 0 ]; then
+      printf 'blocked %s\n' "$(now)" >"$LAST_DIR/$(printf '%s' "$1" | tr ':' '_')"
+      callback_started=true
+    else
+      log "startup blocked $1 committed locally; callback was not started"
+    fi
+  else
+    log "startup blocked $1 stopped before commit rc=$rc; no callback was started"
+  fi
+  hs="${PLACE_SPACE:-}"; hsc=false; [ "${PLACE_CREATED:-0}" = 1 ] && hsc=true
+  ht="${PLACE_TAB:-}"; htc=false; [ "${PLACE_TAB_CREATED:-0}" = 1 ] && htc=true
+  be=herdr; [ "${SCREEN_BACKEND:-}" = hc ] && be=hc
+  jq -cn --arg p "$1" --arg ws "$ws" --arg task "$tid" --arg n "$name" --arg wt "$wt" --arg b "$branch" --arg r "$2" --arg o "$owner" \
+    --arg scr "$(screen_bottom "$1" 12)" --arg hs "$hs" --argjson hsc "$hsc" --arg ht "$ht" --argjson htc "$htc" --arg be "$be" \
+    --argjson cb "$callback_started" '
+    {ok:false, state:"startup_blocked", blocked_reason:$r, prompt_pending:true, callback_started:$cb,
+     hint:"the agent shows a startup dialog and the prompt was NOT typed. Read it (bac read --visible), answer with bac answer <task> <option> (or bac keys); the saved prompt is then submitted automatically (or run bac send <task> --pending)",
+     screen:($scr|split("\n")), task_id:$task, pane_id:$p, workspace_id:$ws, agent_name:$n, worktree:$wt, branch:$b,
+     owner:(if $o == "" then null else $o end)}
+    + (if $be == "hc" then {herdr_space:(if $hs == "" then null else $hs end), created_herdr_space:$hsc,
+        herdr_tab:(if $ht == "" then null else $ht end), created_herdr_tab:$htc} else {} end)'
+}
+
+pending_file() { printf '%s/pending/%s' "$STATE_DIR" "$(printf '%s' "$1" | tr ':' '_')"; }
+save_pending_prompt() {
+  mkdir -p "$STATE_DIR/pending" && chmod 700 "$STATE_DIR/pending"
+  f=$(pending_file "$1"); (umask 077; printf '%s' "$2" >"$f")
+}
+clear_pending_prompt() { rm -f "$(pending_file "$1")"; }
+
+# ---------- inspection / control ----------
+session_of() { printf '%s' "$1" | jq -r '.agent_session.value // empty'; }
+resume_cmd() { # kind session
+  # Herdr (checked up to 0.9.5) does not report codex session ids; codex resume --last (run in the worktree) picks the newest one.
+  case "$1:$2" in
+    grok:) return 0 ;;
+    grok:*) printf 'grok --resume %s' "$2" ;;
+    codex:) printf 'codex resume --last' ;;
+    codex:*) printf 'codex resume %s' "$2" ;;
+  esac
+}
+
+cmd_list() {
+  [ -z "${BAC_ISOLATED_SCOPE:-}" ] || die usage "isolated scope uses status/read/result for explicit tasks; list discovery is disabled"
+  CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) die usage "bac list [--owner <name>]" ;;
+    esac
+  done
+  reg=$(registry_read)
+  agents=$("$HERDR" agent list 2>/dev/null | jq -c '[.result.agents[]? | {key:.pane_id, value:{agent_status, name, agent}}] | from_entries' 2>/dev/null)
+  hc_live="$EMPTY_OBJ"
+  if printf '%s' "$reg" | jq -e '[.panes[]? | select(.backend == "hc")] | length > 0' >/dev/null 2>&1 && have_cmd "$HC"; then
+    hc_live=$("$HC" ls --all --json 2>/dev/null | jq -c \
+      '[.terminals[]? | {key:.address, value:{agent_status:(.status // null), name, agent:.agent, state}}] | from_entries' 2>/dev/null)
+  fi
+  [ -n "$hc_live" ] || hc_live=$EMPTY_OBJ
+  printf '%s' "$reg" | jq -c --argjson a "${agents:-$EMPTY_OBJ}" --argjson h "${hc_live:-$EMPTY_OBJ}" --arg own "$CALLER_OWNER" \
+    '{ok:true, managed:[.panes[] | . + {live:(if .backend == "hc" then ($h[.pane_id] // null) else ($a[.pane_id] // null) end)}]}
+     | if $own == "" then . else .managed |= map(select(.owner == $own)) end'
+}
+
+cmd_status() {
+  TARGET=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) TARGET="$1"; shift ;;
+    esac
+  done
+  require_entry "$TARGET"
+  enforce_owner loose
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    SCREEN_BACKEND=hc
+    ag=$(hc_agent_compat "$PANE")
+  else
+    ag=$("$HERDR" agent get "$PANE" 2>/dev/null | jq -c '.result.agent // null')
+  fi
+  [ -n "$ag" ] || ag=null
+  wt=$(printf '%s' "$ENTRY" | jq -r '.worktree // .cwd // empty')
+  gs=""; gl=""
+  if [ -n "$wt" ] && [ -d "$wt" ]; then
+    gs=$(git -C "$wt" status --short --branch 2>/dev/null | head -n 50)
+    gl=$(git -C "$wt" log --oneline -n 8 2>/dev/null)
+  fi
+  sid=$(session_of "${ag}"); k=$(printf '%s' "$ENTRY" | jq -r '.kind // empty')
+  ss=""; ml=""
+  if [ "$k" = codex ] && [ "$ag" != null ]; then
+    if screen_busy "$PANE"; then ss=working; else ss=$(screen_state "$PANE"); fi
+    ml=$(codex_model_line "$PANE")
+  fi
+  pend=false; [ -f "$(pending_file "$PANE")" ] && pend=true
+  mj=$(model_json "$ml"); qj=$(quota_json)
+  jq -cn --argjson e "$ENTRY" --argjson ag "$ag" --arg gs "$gs" --arg gl "$gl" --arg sid "$sid" --arg rc "$(resume_cmd "$k" "$sid")" \
+    --arg ss "$ss" --arg ml "$ml" --argjson pend "$pend" --argjson model "$mj" --argjson quota "$qj" '
+    {ok:true, entry:$e, owner:($e.owner // null), screen_state:(if $ss=="" then null else $ss end),
+     agent_model:(if $ml=="" then ($e.agent_model // null) else $ml end), model:$model, quota:$quota, prompt_pending:$pend, agent:(if $ag then ($ag | {agent, name, agent_status, pane_id, workspace_id, cwd, foreground_cwd, completion_seq, terminal_title_stripped}) else null end),
+     alive:($ag != null), session_id:(if $sid=="" then null else $sid end), resume:(if $rc=="" then null else $rc end),
+     git:{status:($gs|split("\n")|map(select(.!=""))), log:($gl|split("\n")|map(select(.!="")))}}'
+}
+
+cmd_read() {
+  t="${1:-}"; shift 2>/dev/null || true; lines=80; src=recent-unwrapped
+  CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lines) lines="$2"; shift 2 ;;
+      --visible) src=visible; shift ;;
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) die usage "bac read <task|pane> [--owner <name>] [--lines <n>] [--visible]" ;;
+    esac
+  done
+  require_entry "$t"
+  enforce_owner strict
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    [ "$src" = visible ] && lines=0
+    txt=$("$HC" read "$PANE" --lines "$lines" 2>/dev/null || true)
+    st=$(hc_status_word "$PANE")
+    [ -n "$st" ] || st=none
+    jq -cn --arg p "$PANE" --arg s "$st" --arg t "$txt" '{ok:true, pane_id:$p, status:$s, text:$t}'
+    return
+  fi
+  txt=$("$HERDR" pane read "$PANE" --source "$src" --lines "$lines" 2>&1)
+  st=$("$HERDR" agent get "$PANE" 2>/dev/null | jq -r '.result.agent.agent_status // "none"')
+  jq -cn --arg p "$PANE" --arg s "$st" --arg t "$txt" '{ok:true, pane_id:$p, status:$s, text:$t}'
+}
+
+agent_target() { n=$(printf '%s' "$ENTRY" | jq -r '.agent_name // empty'); printf '%s' "${n:-$PANE}"; }
+
+ANSWER_HINT='answer it with: bac answer <task> <option-number|label> (opens a queued question with shift+left, moves with up/down, presses enter, verifies). Manual: bac read <task> --visible, then bac keys <task> shift+left, bac keys <task> down|up..., bac keys <task> enter. Hooks review: option 2 = trust all, 3 = continue without trusting (or bac keys <task> esc to skip)'
+
+cmd_send() {
+  t="${1:-}"; shift 2>/dev/null || true
+  pending=0
+  CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      --pending) pending=1; shift ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || [ "$pending" = 1 ] || die usage "bac send <task> <text> | bac send <task> --pending"
+  require_entry "$t"
+  enforce_owner strict
+  k=$(printf '%s' "$ENTRY" | jq -r '.kind // empty')
+  [ "$(entry_backend "$ENTRY")" = hc ] && SCREEN_BACKEND=hc
+  if [ "$pending" = 1 ]; then
+    pf=$(pending_file "$PANE"); [ -f "$pf" ] || die no_pending_prompt "no pending launch prompt for $PANE"
+    text=$(cat "$pf")
+  else
+    text="$*"
+  fi
+  if [ "$k" = codex ]; then
+    # Never type into a dialog: digits / letters can pick an option.
+    cs=$(screen_state "$PANE")
+    case "$cs" in hooks_review | question | dialog)
+      jq -cn --arg p "$PANE" --arg cs "$cs" --arg h "$ANSWER_HINT" --arg scr "$(screen_bottom "$PANE" 14)" \
+        '{ok:false, pane_id:$p, status:"blocked", error:{code:"agent_blocked", blocked_reason:$cs, message:"the agent is waiting on a dialog/question; the text was NOT sent", hint:$h}, screen:($scr|split("\n"))}'
+      exit 1 ;;
+    esac
+  fi
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then
+    arm_pane "$PANE" || die registry_error "pane was not armed; the text was not sent"
+    hc_send_text "$PANE" "$k" "$text"; prc=$?
+    [ "$prc" = 0 ] && [ "$pending" = 1 ] && clear_pending_prompt "$PANE"
+    [ "$prc" = 0 ] && [ "$pending" = 0 ] && [ -f "$(pending_file "$PANE")" ] && clear_pending_prompt "$PANE"
+    st=$(hc_status_word "$PANE")
+    printf '%s' "${PROMPT_RESULT:-null}" | jq -c --argjson prc "$prc" --arg p "$PANE" --arg h "$ANSWER_HINT" --arg st "$st" \
+      '{ok:($prc==0), pane_id:$p, status:(if (.status | type) == "string" then .status else ($st // null) end),
+        error:(if .error then (.error + (if ((.error.code // "") | test("blocked")) then {hint:$h} else {} end)) else null end)}' 2>/dev/null ||
+      jq -cn --argjson prc "$prc" --arg p "$PANE" '{ok:($prc==0), pane_id:$p, status:null, error:{code:"unparsed_result"}}'
+    return
+  fi
+  arm_pane "$PANE" || die registry_error "pane was not armed; the text was not sent"
+  BAC_PROMPT_KIND="$k" prompt_with_retry "$(agent_target)" "$PANE" "$text"; prc=$?
+  [ "$prc" = 0 ] && [ "$pending" = 1 ] && clear_pending_prompt "$PANE"
+  [ "$prc" = 0 ] && [ "$pending" = 0 ] && [ -f "$(pending_file "$PANE")" ] && clear_pending_prompt "$PANE" # superseded by a manual prompt
+  printf '%s' "${PROMPT_RESULT:-}" | jq -c --argjson prc "$prc" --arg p "$PANE" --arg h "$ANSWER_HINT" \
+    '{ok:($prc==0), pane_id:$p, status:(.result.agent.agent_status // null),
+      error:(if .error then (.error + (if ((.error.code // "") | test("blocked")) then {hint:$h} else {} end)) else null end)}' 2>/dev/null ||
+    jq -cn --argjson prc "$prc" --arg p "$PANE" '{ok:($prc==0), pane_id:$p, status:null, error:{code:"unparsed_result"}}'
+}
+
+# options_from_text — stdin: dialog screen; prints "<n>\t<selected 0|1>\t<label>" for the last numbered list (starting at 1).
+options_from_text() {
+  awk '
+    { line=$0; sel=0
+      if (match(line, /^[[:space:]]*›[[:space:]]*/)) { sel=1; line=substr(line, RLENGTH+1) } else { sub(/^[[:space:]]+/, "", line) }
+      if (match(line, /^[0-9]+\. /)) {
+        n=substr(line, 1, RLENGTH-2)+0; lab=substr(line, RLENGTH+1)
+        if (n == 1) { cnt=0 }
+        if (n == cnt+1) { cnt++; num[cnt]=n; s[cnt]=sel; l[cnt]=lab }
+      }
+    }
+    END { for (i=1; i<=cnt; i++) printf "%d\t%d\t%s\n", num[i], s[i], l[i] }'
+}
+dialog_open() { printf '%s\n' "$1" | grep -Eq 'enter (submit|confirm|continue)'; }
+# press_keys <target> <key>... — herdr agent send-keys, or hc keys. Keys stay separate words.
+press_keys() {
+  tgt="$1"; shift
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then
+    "$HC" keys "$tgt" "$@" >/dev/null 2>&1 || true
+  else
+    "$HERDR" agent send-keys "$tgt" "$@" >/dev/null 2>&1 || true
+  fi
+}
+
+# bac answer <task> <option-number|label> — answer a Codex question dialog / queued question / startup dialog.
+cmd_answer() {
+  t=""; choice=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) if [ -z "$t" ]; then t="$1"; else choice="$1"; fi; shift ;;
+    esac
+  done
+  [ -n "$t" ] && [ -n "$choice" ] || die usage "bac answer <task|pane> [--owner <name>] <option-number|label>"
+  require_entry "$t"
+  enforce_owner strict
+  [ "$(entry_backend "$ENTRY")" = hc ] && SCREEN_BACKEND=hc
+  tgt=$(agent_target)
+  scr=$(screen_bottom "$PANE" 30)
+  if ! dialog_open "$scr"; then
+    if printf '%s\n' "$scr" | grep -Eq 'to answer[[:space:]]*$'; then
+      press_keys "$tgt" shift+left; log "answer $PANE: opened queued question"
+      sleep 1; scr=$(screen_bottom "$PANE" 30)
+    fi
+  fi
+  dialog_open "$scr" || {
+    jq -cn --arg p "$PANE" --arg scr "$scr" '{ok:false, pane_id:$p, error:{code:"no_dialog",
+      message:"no numbered dialog is open (for a \"t trust all · enter review · esc close\" banner use bac keys <task> t|enter|esc)"}, screen:($scr|split("\n"))}'
+    exit 1; }
+  opts=$(printf '%s\n' "$scr" | options_from_text)
+  [ -n "$opts" ] || die no_options "dialog has no numbered options; use bac keys"
+  case "$choice" in
+    *[!0-9]*) want=$(printf '%s\n' "$opts" | awk -F '\t' -v c="$choice" 'index(tolower($3), tolower(c)) {print $1}')
+      [ "$(printf '%s\n' "$want" | grep -c .)" = 1 ] || die ambiguous_choice "label '$choice' matches $(printf '%s\n' "$want" | grep -c .) options: $(printf '%s' "$opts" | tr '\t\n' ' ;')" ;;
+    *) want="$choice" ;;
+  esac
+  printf '%s\n' "$opts" | awk -F '\t' -v w="$want" '$1 == w {f=1} END {exit !f}' || die bad_choice "no option $want: $(printf '%s' "$opts" | tr '\t\n' ' ;')"
+  tries=0
+  while :; do
+    cur=$(printf '%s\n' "$opts" | awk -F '\t' '$2 == 1 {print $1; exit}')
+    [ -n "$cur" ] || cur=1
+    [ "$cur" = "$want" ] && break
+    tries=$((tries + 1)); [ "$tries" -le 3 ] || die answer_nav_failed "could not move the selection to option $want (at $cur)"
+    if [ "$want" -gt "$cur" ]; then key=down; d=$((want - cur)); else key=up; d=$((cur - want)); fi
+    keys=""; i=0; while [ "$i" -lt "$d" ]; do keys="$keys $key"; i=$((i + 1)); done
+    # shellcheck disable=SC2086
+    press_keys "$tgt" $keys
+    sleep 1; scr=$(screen_bottom "$PANE" 30); opts=$(printf '%s\n' "$scr" | options_from_text)
+  done
+  label=$(printf '%s\n' "$opts" | awk -F '\t' -v w="$want" '$1 == w {print $3; exit}')
+  press_keys "$tgt" enter
+  log "answer $PANE: option $want ($label)"
+  sleep 2
+  after=$(screen_bottom "$PANE" 30); still=false
+  if dialog_open "$after" && [ "$(printf '%s\n' "$after" | options_from_text)" = "$opts" ]; then still=true; fi
+  arm_pane "$PANE" || die registry_error "the dialog was answered but the pane was not armed; no success result was returned"
+  sent=null
+  pf=$(pending_file "$PANE")
+  if [ "$still" = false ] && [ -f "$pf" ]; then
+    k=$(printf '%s' "$ENTRY" | jq -r '.kind // empty')
+    WAIT_CWD=$(printf '%s' "$ENTRY" | jq -r '.worktree // .cwd // empty')
+    if [ "${SCREEN_BACKEND:-}" = hc ]; then wait_hc_ready "$PANE" "$k"; else wait_input_ready "$PANE" "$k"; fi
+    wrc=$?
+    if [ "$wrc" = 0 ]; then
+      if [ "${SCREEN_BACKEND:-}" = hc ]; then hc_send_text "$PANE" "$k" "$(cat "$pf")"; else
+        BAC_PROMPT_KIND="$k" prompt_with_retry "$tgt" "$PANE" "$(cat "$pf")"
+      fi
+      prc=$?
+      if [ "$prc" = 0 ]; then clear_pending_prompt "$PANE"; sent=true; else sent=false; fi
+    else
+      sent=false; log "answer $PANE: pending prompt kept (wait rc=$wrc ${WAIT_STATE:-})"
+    fi
+  fi
+  if [ "${SCREEN_BACKEND:-}" = hc ]; then st=$(hc_status_word "$PANE"); else st=$(agent_status_of "$PANE"); fi
+  jq -cn --arg p "$PANE" --arg w "$want" --arg l "$label" --argjson still "$still" --argjson sent "$sent" --arg st "$st" \
+    --arg ws "${WAIT_STATE:-}" --arg scr "$(screen_bottom "$PANE" 10)" '
+    {ok:($still|not), pane_id:$p, answered:{option:($w|tonumber), label:$l}, dialog_still_open:$still,
+     pending_prompt_sent:$sent, next_dialog:(if $ws=="" then null else $ws end), status_after:$st, screen:($scr|split("\n"))}'
+}
+
+# bac owner <task> [<name>|--clear] — show or reassign who receives this task'"'"'s callbacks.
+cmd_owner() {
+  t=""; v=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      --clear) v=--clear; shift ;;
+      *) if [ -z "$t" ]; then t="$1"; else v="$1"; fi; shift ;;
+    esac
+  done
+  require_entry "$t"
+  enforce_owner strict
+  if [ -n "$v" ]; then
+    if [ "$v" = --clear ]; then v=""; else valid_owner "$v" || die usage "owner must match $OWNER_RE"; fi
+    if ! registry_update '.panes[$p].owner = (if $o == "" then null else $o end)' --arg p "$PANE" --arg o "$v"; then
+      die io "registry was not updated; the previous file is unchanged"
+    fi
+    log "owner $PANE -> ${v:-<none>}"
+    ENTRY=$(entry_for_pane "$PANE")
+  fi
+  o=$(printf '%s' "$ENTRY" | jq -r '.owner // empty')
+  route=primary; why=""
+  if [ -n "$o" ]; then
+    if [ -n "$(cfg_owner_target "$o")" ]; then route="owner:$o"; else route=fallback; why=owner_not_configured; fi
+  fi
+  jq -cn --arg p "$PANE" --arg o "$o" --arg r "$route" --arg w "$why" '{ok:true, pane_id:$p, owner:(if $o=="" then null else $o end), route:$r, fallback_reason:(if $w=="" then null else $w end)}'
+}
+
+cmd_keys() {
+  t="${1:-}"; shift 2>/dev/null || true
+  CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || die usage "bac keys <task> <key>..."
+  require_entry "$t"
+  enforce_owner strict
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    out=$("$HC" keys --json "$PANE" "$@" 2>>"$LOG") || true
+    st=$(printf '%s' "$out" | jq -r 'if (.status | type) == "string" then .status else empty end' 2>/dev/null || true)
+    [ -n "$st" ] || st=$(hc_status_word "$PANE")
+    [ -n "$st" ] || st=none
+    log "keys $PANE: $*"
+    err=$(printf '%s' "$out" | jq -r '.error.kind // empty' 2>/dev/null || true)
+    jq -cn --arg o "$out" --arg s "$st" --arg p "$PANE" --arg err "$err" \
+      '{ok:($err == ""), pane_id:$p, status_after:$s, hc:($o|(try fromjson catch .))}'
+    return
+  fi
+  out=$("$HERDR" agent send-keys "$(agent_target)" "$@" 2>&1)
+  sleep 1
+  st=$("$HERDR" agent get "$PANE" 2>/dev/null | jq -r '.result.agent.agent_status // "none"')
+  log "keys $PANE: $*"
+  jq -cn --arg o "$out" --arg s "$st" --arg p "$PANE" '{ok:($o|test("\"ok\"")), pane_id:$p, status_after:$s, herdr:($o|(try fromjson catch .))}'
+}
+
+cmd_wait() {
+  CALLER_OWNER="${BAC_OWNER:-}"
+  t=""; first=1
+  tf=$(mktemp)
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *)
+        if [ "$first" = 1 ]; then t="$1"; first=0; else printf '%s\n' "$1" >>"$tf"; fi
+        shift ;;
+    esac
+  done
+  set --
+  while IFS= read -r a; do set -- "$@" "$a"; done <"$tf"
+  rm -f "$tf"
+  require_entry "$t"
+  enforce_owner loose
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    hc_cmd_wait "$@"
+    return
+  fi
+  out=$("$HERDR" agent wait "$(agent_target)" "$@" 2>&1)
+  jq -cn --arg o "$out" '($o|(try fromjson catch {raw:.})) as $j | {ok:($j.result != null), status:($j.result.agent.agent_status // null), error:($j.error // null)}'
+}
+
+# hc wait speaks seconds and ends when the program leaves `working`. --until polls for those words.
+hc_cmd_wait() {
+  untils=""; tmo_ms=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --until) untils="$untils $2"; shift 2 ;;
+      --timeout) tmo_ms="$2"; shift 2 ;;
+      *) die usage "bac wait (hc): --until <state> and --timeout <ms>" ;;
+    esac
+  done
+  sec=180
+  if [ -n "$tmo_ms" ]; then sec=$((tmo_ms / 1000)); [ "$sec" -lt 1 ] && sec=1; fi
+  if [ -z "$untils" ]; then
+    out=$("$HC" wait --json "$PANE" --timeout "$sec" 2>>"$LOG") || true
+    jq -cn --arg o "$out" '($o|(try fromjson catch {raw:.})) as $j |
+      {ok:(($j.ended // false) == true or (($j.status // "") != "" and ($j.reason // "") != "timeout")),
+       status:($j.status // null), error:(if ($j.reason // "") == "timeout" then {code:"timeout", message:"hc wait checked in"} else ($j.error // null) end)}'
+    return
+  fi
+  t0=$(now)
+  while [ $(($(now) - t0)) -lt "$sec" ]; do
+    w=$(hc_status_word "$PANE")
+    for u in $untils; do
+      if [ "$w" = "$u" ] || { [ "$u" = blocked ] && [ "$w" = error ]; }; then
+        jq -cn --arg s "$w" '{ok:true, status:$s, error:null}'
+        return
+      fi
+    done
+    js=$(hc_get_json "$PANE" 2>/dev/null || true)
+    if [ "$(printf '%s' "$js" | jq -r '.state // empty' 2>/dev/null)" = finished ]; then
+      jq -cn --arg s "$w" '{ok:false, status:(if $s == "" then null else $s end), error:{code:"finished", message:"the terminal program ended"}}'
+      return
+    fi
+    sleep 1
+  done
+  jq -cn --arg s "$(hc_status_word "$PANE")" '{ok:false, status:(if $s == "" then null else $s end), error:{code:"timeout", message:"bac wait timed out"}}'
+}
+
+cmd_result() {
+  TARGET=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) TARGET="$1"; shift ;;
+    esac
+  done
+  require_entry "$TARGET"
+  enforce_owner loose
+  wt=$(printf '%s' "$ENTRY" | jq -r '.worktree // .cwd // empty')
+  bc=$(printf '%s' "$ENTRY" | jq -r '.base_commit // empty')
+  k=$(printf '%s' "$ENTRY" | jq -r '.kind // empty')
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    ag=$(hc_agent_compat "$PANE")
+  else
+    ag=$("$HERDR" agent get "$PANE" 2>/dev/null | jq -c '.result.agent // null')
+  fi
+  [ -n "$ag" ] || ag=null
+  sid=$(printf '%s' "$ENTRY" | jq -r '.session_id // empty'); [ -n "$sid" ] || sid=$(session_of "$ag")
+  commits=""; stat=""; dirty=""; head=""; br=""
+  if [ -n "$wt" ] && [ -d "$wt" ]; then
+    head=$(git -C "$wt" rev-parse HEAD 2>/dev/null); br=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+    if [ -n "$bc" ]; then
+      commits=$(git -C "$wt" log --format='%h %s' "$bc..HEAD" 2>/dev/null)
+      stat=$(git -C "$wt" diff --stat "$bc" HEAD 2>/dev/null | tail -n 30)
+    else
+      commits=$(git -C "$wt" log --format='%h %s' -n 5 2>/dev/null)
+    fi
+    dirty=$(git -C "$wt" status --short 2>/dev/null | head -n 40)
+  fi
+  jq -cn --argjson e "$ENTRY" --argjson ag "$ag" --arg c "$commits" --arg s "$stat" --arg d "$dirty" --arg h "$head" \
+    --arg br "$br" --arg sid "$sid" --arg rc "$(resume_cmd "$k" "$sid")" '
+    def lines: split("\n")|map(select(.!=""));
+    {ok:true, task_id:$e.task_id, pane_id:$e.pane_id, kind:$e.kind, origin:$e.origin, status:($ag.agent_status // null),
+     worktree:($e.worktree // $e.cwd), branch:$br, base_commit:($e.base_commit // null), head:$h,
+     commits:($c|lines), diff_stat:($s|lines), uncommitted:($d|lines),
+     session_id:(if $sid=="" then null else $sid end), resume:(if $rc=="" then null else "cd \(($e.worktree // $e.cwd)) && \($rc)" end)}'
+}
+
+cmd_stop() {
+  TARGET=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) TARGET="$1"; shift ;;
+    esac
+  done
+  require_entry "$TARGET"
+  enforce_owner strict
+  if [ "$(entry_backend "$ENTRY")" = hc ]; then
+    hc_cmd_stop
+    return
+  fi
+  origin=$(printf '%s' "$ENTRY" | jq -r .origin)
+  ws=$(printf '%s' "$ENTRY" | jq -r '.workspace_id // empty')
+  created=$(printf '%s' "$ENTRY" | jq -r '.created_workspace // false')
+  # Save session id for bac result after the pane is gone.
+  sid=$("$HERDR" agent get "$PANE" 2>/dev/null | jq -r '.result.agent.agent_session.value // empty')
+  closed=false
+  if [ "$origin" = launched ] && [ "$created" = true ] && [ -n "$ws" ]; then
+    # Only close the workspace bac created, and only if it still holds just our pane.
+    pc=$("$HERDR" workspace get "$ws" 2>/dev/null | jq -r '.result.workspace.pane_count // 0')
+    if [ "$pc" = 1 ]; then
+      "$HERDR" workspace close "$ws" >/dev/null 2>&1 && closed=true
+    else
+      log "stop: workspace $ws has $pc panes; closing only pane $PANE"
+      "$HERDR" pane close "$PANE" >/dev/null 2>&1 && closed=true
+    fi
+  fi
+  clear_pending_prompt "$PANE"
+  e=$(do_reclaim "$PANE" stopped)
+  finish_commit_rc $? "stop"
+  [ -n "$sid" ] && printf '%s\n' "$e" | jq -c --arg s "$sid" '. + {session_id:$s, ended:"stopped_session"}' >>"$HISTORY"
+  jq -cn --argjson e "$e" --argjson c "$closed" --arg sid "$sid" '{ok:true, task_id:$e.task_id, origin:$e.origin, workspace_closed:$c,
+     worktree_kept:($e.worktree // null), session_id:(if $sid=="" then null else $sid end),
+     note:(if $e.origin=="handover" then "handover pane unregistered; user pane left running" else null end)}'
+}
+
+hc_cmd_stop() {
+  origin=$(printf '%s' "$ENTRY" | jq -r .origin)
+  created=$(printf '%s' "$ENTRY" | jq -r '.created_terminal // false')
+  closed=false
+  if [ "$origin" = launched ] && [ "$created" = true ]; then
+    if "$HC" kill --json "$PANE" >/dev/null 2>&1; then
+      closed=true
+      i=0
+      while [ "$i" -lt 15 ]; do
+        js=$(hc_get_json "$PANE" 2>/dev/null || true)
+        [ "$(printf '%s' "$js" | jq -r '.state // empty' 2>/dev/null)" = finished ] && break
+        [ -z "$js" ] && break
+        i=$((i + 1)); sleep 0.2
+      done
+    else
+      log "hc kill failed for $PANE"
+    fi
+    "$HC" rm --json "$PANE" >/dev/null 2>&1 || log "hc rm $PANE did not remove it (left for a later stop)"
+  fi
+  clear_pending_prompt "$PANE"
+  e=$(do_reclaim "$PANE" stopped)
+  finish_commit_rc $? "stop"
+  jq -cn --argjson e "$e" --argjson c "$closed" '{ok:true, task_id:$e.task_id, origin:$e.origin, workspace_closed:$c,
+     worktree_kept:($e.worktree // null), session_id:null,
+     note:(if $e.origin=="handover" then "handover terminal unregistered; it was left running"
+       elif $c then "hc terminal killed and removed" else "hc terminal left running; unregister only" end)}'
+}
+
+cmd_handover_cli() {
+  pane=""; note=""; howner=""
+  while [ $# -gt 0 ]; do case "$1" in --pane) pane="$2"; shift 2 ;; --note) note="$2"; shift 2 ;; --owner) howner="$2"; shift 2 ;; --backend) HANDOVER_BACKEND="$2"; shift 2 ;; *) pane="$1"; shift ;; esac; done
+  case "${HANDOVER_BACKEND:-}" in "" | herdr | hc) ;; *) die usage "--backend must be herdr or hc" ;; esac
+  [ -n "$pane" ] || die usage "bac handover --pane <id> [--note <text>] [--owner <name>]"
+  e=$(do_handover "$pane" "$note" "$howner")
+  printf '%s' "$e" | jq -e '.ok == false' >/dev/null 2>&1 && { printf '%s\n' "$e"; exit 1; }
+  printf '%s' "$e" | jq -c 'if .already_managed == true then {ok:true, already_managed:true, entry:(del(.already_managed))} else {ok:true, already_managed:false, entry:.} end'
+}
+cmd_reclaim_cli() {
+  pane=""; CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pane) pane="$2"; shift 2 ;;
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) pane="$1"; shift ;;
+    esac
+  done
+  [ -n "$pane" ] || die usage "bac reclaim --pane <id> [--owner <name>]"
+  require_entry "$pane"
+  enforce_owner strict
+  e=$(do_reclaim "$pane" reclaim)
+  finish_commit_rc $? "reclaim"
+  jq -cn --argjson e "$e" '{ok:true, entry:$e}'
+}
+
+# webhook_rows_json — name + host only. Dots-endpoint rows are inactive when that module is off.
+webhook_rows_json() {
+  dots_eval
+  {
+    purl="${BAC_WEBHOOK_URL:-$(cfg_get webhook_url)}"
+    if [ -n "$purl" ]; then
+      jq -nc --arg h "$(url_host "$purl")" '{name:"primary", host:$h, active:true, reason:null}'
+    else
+      jq -nc '{name:"primary", host:null, active:false, reason:"webhook_url is not set"}'
+    fi
+    cfg_owners | while IFS="$US" read -r on ou _ohn _ohv; do
+      [ -n "$on" ] || continue
+      act=true; why=""
+      if is_dots_target "$ou" && [ "$DOTS_ON" != 1 ]; then act=false; why="dots module off"; fi
+      jq -nc --arg n "owner:$on" --arg h "$(url_host "$ou")" --argjson a "$act" --arg w "$why" \
+        '{name:$n, host:$h, active:$a, reason:(if $w == "" then null else $w end)}'
+    done
+    i=0
+    cfg_extra_webhooks | while IFS="$US" read -r xu _xhn _xhv; do
+      i=$((i + 1))
+      act=true; why=""
+      if is_dots_target "$xu" && [ "$DOTS_ON" != 1 ]; then act=false; why="dots module off"; fi
+      jq -nc --arg n "extra:$i" --arg h "$(url_host "$xu")" --argjson a "$act" --arg w "$why" \
+        '{name:$n, host:$h, active:$a, reason:(if $w == "" then null else $w end)}'
+    done
+  } | jq -sc .
+}
+
+# One task row for `bac report`. Live check only when that backend's module is on.
+report_task_row() {
+  e="$1"
+  be=$(entry_backend "$e")
+  pane=$(printf '%s' "$e" | jq -r '.pane_id // empty')
+  st=$(printf '%s' "$e" | jq -r '.last_status // empty')
+  alive=false; stale=true
+  if [ "$be" = hc ]; then
+    module_fill hc
+    if [ "$MOD_ENABLED" = 1 ]; then
+      js=$(hc_get_json "$pane" 2>/dev/null || true)
+      state=$(printf '%s' "$js" | jq -r '.state // empty' 2>/dev/null || true)
+      word=$(printf '%s' "$js" | jq -r 'if (.status|type) == "object" then (.status.state // empty) else empty end' 2>/dev/null || true)
+      if [ "$state" = live ]; then alive=true; stale=false; [ -n "$word" ] && st="$word"
+      elif [ "$state" = finished ]; then alive=false; stale=false
+      fi
+    fi
+  else
+    module_fill herdr_tui
+    if [ "$MOD_ENABLED" = 1 ]; then
+      ag=$("$HERDR" agent get "$pane" 2>/dev/null || true)
+      if printf '%s' "$ag" | jq -e '.result.agent' >/dev/null 2>&1; then
+        alive=true; stale=false
+        word=$(printf '%s' "$ag" | jq -r '.result.agent.agent_status // empty')
+        [ -n "$word" ] && st="$word"
+      else
+        alive=false; stale=false
+      fi
+    fi
+  fi
+  printf '%s' "$e" | jq -nc --argjson e "$e" --arg st "$st" --argjson alive "$alive" --argjson stale "$stale" \
+    '{task_id:($e.task_id // null), kind:($e.kind // null), backend:($e.backend // "herdr"),
+      owner:($e.owner // null), pane_id:($e.pane_id // null), status:(if $st == "" then null else $st end),
+      alive:$alive, stale:$stale, repo:($e.repo // null), worktree:($e.worktree // $e.cwd // null)}'
+}
+
+report_tasks_json() {
+  rows=$(registry_read | jq -c '.panes[]?' 2>/dev/null || true)
+  if [ -z "$rows" ]; then printf '[]'; return 0; fi
+  {
+    printf '%s\n' "$rows" | while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      report_task_row "$e"
+    done
+  } | jq -sc .
+}
+
+hc_watch_running() {
+  pidf="$STATE_DIR/hc-watch.pid"
+  [ -f "$pidf" ] || return 1
+  old=$(cat "$pidf" 2>/dev/null || true)
+  [ -n "$old" ] && kill -0 "$old" 2>/dev/null
+}
+
+backend_effective() {
+  ov_hc=$(module_config_enabled hc)
+  ov_h=$(module_config_enabled herdr_tui)
+  be=$(cfg_get backend); be=${be:-auto}
+  case "$be" in
+    hc | herdr) printf '%s' "$be"; return 0 ;;
+  esac
+  if [ "$ov_hc" != false ] && { [ "$ov_hc" = true ] || hc_core_up; }; then printf 'hc'; return 0; fi
+  if [ "$ov_h" != false ] && { [ "$ov_h" = true ] || herdr_server_up; }; then printf 'herdr'; return 0; fi
+  printf 'none'
+}
+
+cmd_report() {
+  CALLER_OWNER="${BAC_OWNER:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) CALLER_OWNER="$2"; shift 2 ;;
+      *) die usage "bac report [--owner <name>]" ;;
+    esac
+  done
+  mods=$(modules_json)
+  hooks=$(webhook_rows_json)
+  tasks=$(report_tasks_json)
+  watch=false; hc_watch_running && watch=true
+  be=$(cfg_get backend); be=${be:-auto}
+  jq -nc --arg host "$(host_name)" --arg v "$BAC_VERSION" --arg be "$be" --arg eff "$(backend_effective)" \
+    --argjson modules "$mods" --argjson webhooks "$hooks" --argjson tasks "$tasks" --argjson watch "$watch" --arg own "$CALLER_OWNER" \
+    '{ok:true, host:$host, version:$v, contract:"bac.v1", source:"bot-as-collie", backend_default:$be, backend_effective:$eff,
+      modules:$modules, webhooks:$webhooks, hc_watch:{running:$watch}, tasks:$tasks}
+     | if $own == "" then . else .tasks |= map(select(.owner == $own)) end'
+}
+
+cmd_doctor() {
+  url="$(cfg_get webhook_url)"; host=""
+  [ -n "$url" ] && host=$(printf '%s' "$url" | sed 's#^[a-z]*://##; s#/.*##')
+  mode=""; [ -f "$CONFIG_FILE" ] && mode=$(file_mode "$CONFIG_FILE")
+  linked=$("$HERDR" plugin list 2>/dev/null | grep -c "$PLUGIN_ID" || true)
+  hcver=""; have_cmd "$HC" && hcver=$("$HC" --version 2>/dev/null | head -n 1)
+  be=$(cfg_get backend); be=${be:-auto}
+  mods=$(modules_json)
+  jq -cn --arg v "$BAC_VERSION" --arg cfg "$CONFIG_FILE" --arg mode "$mode" --arg host "$host" \
+    --arg hn "$(cfg_get webhook_header_name)" --arg hv "$( [ -n "$(cfg_get webhook_header_value)" ] && echo set)" \
+    --arg herdr "$("$HERDR" --version 2>/dev/null)" --arg hcver "$hcver" --arg be "$be" \
+    --arg jq "$(jq --version)" --arg curl "$(command -v curl)" \
+    --arg xhosts "$(cfg_extra_webhooks | while IFS="$US" read -r xu _xn _xv; do url_host "$xu"; printf ' '; done)" \
+    --arg reg "$REGISTRY" --arg log "$LOG" --argjson linked "${linked:-0}" --arg allow "$(cfg_list allowed_repos | tr '\n' ' ')" \
+    --arg owners "$(cfg_owners | while IFS="$US" read -r on ou _hn ohv; do printf '%s\t%s\t%s\n' "$on" "$(url_host "$ou")" "$( [ -n "$ohv" ] && echo set)"; done)" \
+    --argjson cargs "$(cfg_array codex_args | jq -R . | jq -sc .)" --arg cdef "$(codex_user_defaults)" \
+    --arg fl "$(command -v flock >/dev/null 2>&1 && echo yes || echo no)" \
+    --arg sha "$(command -v sha256sum >/dev/null 2>&1 && echo sha256sum || { command -v shasum >/dev/null 2>&1 && echo shasum || echo; })" \
+    --arg py "$(command -v python3 >/dev/null 2>&1 && echo yes || echo no)" \
+    --argjson modules "$mods" '
+    {ok:true, version:$v, contract:"bac.v1", source:"bot-as-collie",
+     generation_lock:"fcntl", lock_helper:"python3", lock_reclaim:"kernel-release",
+     flock_required:false,
+     flock_present:(if $fl == "yes" then true else false end),
+     python3:($py == "yes"),
+     sha256:($sha != ""),
+     herdr:$herdr, hc:(if $hcver == "" then null else $hcver end), backend:$be,
+     modules:$modules,
+     jq:$jq, curl:($curl != ""), plugin_linked:($linked > 0),
+     config:{path:$cfg, exists:($mode != ""), mode:(if $mode=="" then null else $mode end), mode_ok:($mode=="600" or $mode=="400"),
+       webhook_host:(if $host=="" then null else $host end), header_name:(if $hn=="" then null else $hn end), header_value_set:($hv=="set"),
+       extra_webhooks:{count:($xhosts|split(" ")|map(select(.!=""))|length), hosts:($xhosts|split(" ")|map(select(.!="")))},
+       allowed_repos:($allow|split(" ")|map(select(.!=""))),
+       owners:[$owners|split("\n")[]|select(.!="")|split("\t")|{name:.[0], host:.[1], header_value_set:(.[2]=="set")}],
+       codex_args:$cargs},
+     codex_user_defaults:($cdef|split("\n")|map(select(.!=""))),
+     codex_args_note:(if ($cargs|length)==0 then "codex_args is empty. The model key is read only when BAC_ALLOW_CODEX_CONFIG=1, and only that key." else null end),
+     registry:$reg, log:$log}'
+}
+
+codex_user_defaults() { # model key only, and only when the operator opts in. Never a credential scan.
+  codex_model_config
+}
+
+cmd_test_webhook() {
+  BAC_CTX="test"; towner=""
+  while [ $# -gt 0 ]; do case "$1" in --owner) towner="$2"; shift 2 ;; *) die usage "bac test-webhook [--owner <name>]" ;; esac; done
+  [ -z "$towner" ] || valid_owner "$towner" || die usage "owner must match $OWNER_RE"
+  notify "$(build_event test "" "$(jq -cn --arg o "$towner" 'if $o == "" then {} else {owner:$o} end')")" \
+    || die lock_unavailable "event was not stamped; no webhook was sent"
+  if [ -n "${BAC_TEST_DRAIN_SEC:-}" ]; then
+    sleep "$BAC_TEST_DRAIN_SEC"
+  else
+    t=$(cfg_get webhook_timeout_sec); sleep $(( ${t:-5} * 2 + 2 ))
+  fi
+  n=$(( $(cfg_extra_webhooks | grep -c .) + 2 ))
+  jq -cn --arg l "$(tail -n 1 "$LOG")" --arg r "$(grep 'webhook' "$LOG" | tail -n "$n")" \
+    '{ok:true, last_log:$l, recent_webhook_logs:($r|split("\n")|map(select(.!="")))}'
+}
+
+cmd_capabilities() {
+  jq -cn '{ok:true, contract:"bac.v1", source:"bot-as-collie", model_freshness_sec:900,
+    quota:{value:null, unit:null, provenance:"unknown", observed_at:null, freshness:"unknown"},
+    kinds:[
+      {id:"codex", support:"supported"},
+      {id:"grok", support:"supported"},
+      {id:"pi", support:"rejected", reason:"not_implemented"},
+      {id:"antigravity", support:"rejected", reason:"not_implemented"}
+    ]}'
+}
+
+# Offline fixture migration only. Refuses live directories. Does not overwrite an existing destination.
+cmd_migrate() {
+  src=""; dst=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fixture) src="$2"; shift 2 ;;
+      --dest) dst="$2"; shift 2 ;;
+      *) die usage "bac migrate --fixture <src-dir> --dest <dst-dir>" ;;
+    esac
+  done
+  [ -n "$src" ] && [ -n "$dst" ] || die usage "bac migrate --fixture <src-dir> --dest <dst-dir>"
+  root=$(bac_root) || die io "could not resolve the bac install root from $0"
+  sh "$root/contracts/bac/v1/migrate-fixture.sh" "$src" "$dst"
+}
+
+usage() {
+  cat <<'U'
+bac — Grok Bot bridge for Herdr and herdr-core (JSON output)
+  bac launch --repo <path> --kind grok|codex --task <id> [--worktree <branch>|--no-worktree] [--base <ref>]
+             (--prompt <text> | --prompt-file <f>) [--owner <name>] [--backend auto|herdr|hc] [-- <agent args>]
+             (owner defaults to $BAC_OWNER; callbacks go to that owner's webhook, else the primary)
+             (backend defaults to config backend, else BAC_BACKEND, else auto: hc when its server is up, else herdr)
+  bac list
+  bac status <task|pane>          bac read <task|pane> [--lines N] [--visible]
+  bac send <task|pane> <text>     bac send <task|pane> --pending   (saved launch prompt)
+  bac answer <task|pane> <option-number|label>   (Codex question / startup dialog)
+  bac owner <task|pane> [<name>|--clear]
+  bac keys <task|pane> <key>...   (herdr key names: enter esc up down shift+left t ...)
+  bac wait <task|pane> [--until S]... [--timeout MS]
+  bac result <task|pane>          bac stop <task|pane>
+  bac handover --pane <id> [--note <text>] [--owner <name>] [--backend herdr|hc]    bac reclaim --pane <id>
+  bac doctor                      bac report
+  bac test-webhook [--owner <name>]
+  bac report                      machine-readable module, webhook, and task status (no secrets)
+Internal: bac hook (Herdr TUI plugin event), bac action handover|reclaim,
+          bac hc-watch (follow hc events for managed terminals)
+U
+}
+
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+if [ -n "${BAC_ISOLATED_SCOPE:-}" ]; then
+  valid_owner "$BAC_ISOLATED_SCOPE" || die usage "invalid BAC_ISOLATED_SCOPE"
+  [ -n "${BAC_STATE_DIR:-}" ] && [ -n "${BAC_DATA_DIR:-}" ] && [ -n "${BAC_CONFIG:-}" ] \
+    || die usage "isolated scope requires explicit BAC_STATE_DIR, BAC_DATA_DIR and BAC_CONFIG"
+  [ "$(module_config_enabled dots)" = false ] || die usage "isolated scope requires modules.dots enabled=false"
+  # Use only the dedicated config, never inherited production routing overrides.
+  unset BAC_WEBHOOK_URL BAC_WEBHOOK_HEADER_NAME BAC_WEBHOOK_HEADER_VALUE
+  # Pin backend selection so auto discovery cannot start or inspect a TUI backend.
+  export BAC_BACKEND=hc
+fi
+case "$cmd" in
+  hook) cmd_hook "$@" ;;
+  action) cmd_action "$@" ;;
+  launch) cmd_launch "$@" ;;
+  list) cmd_list "$@" ;;
+  status) cmd_status "$@" ;;
+  read) cmd_read "$@" ;;
+  send) cmd_send "$@" ;;
+  keys) cmd_keys "$@" ;;
+  answer) cmd_answer "$@" ;;
+  owner) cmd_owner "$@" ;;
+  wait) cmd_wait "$@" ;;
+  result) cmd_result "$@" ;;
+  stop) cmd_stop "$@" ;;
+  handover) cmd_handover_cli "$@" ;;
+  reclaim) cmd_reclaim_cli "$@" ;;
+  doctor) cmd_doctor ;;
+  report) cmd_report "$@" ;;
+  capabilities) cmd_capabilities ;;
+  migrate) cmd_migrate "$@" ;;
+  test-webhook) cmd_test_webhook "$@" ;;
+  hc-watch) cmd_hc_watch "$@" ;;
+  version | --version) jq -cn --arg v "$BAC_VERSION" '{ok:true,version:$v,contract:"bac.v1",source:"bot-as-collie"}' ;;
+  help | -h | --help) usage ;;
+  *) die usage "unknown command $cmd (bac help)" ;;
+esac

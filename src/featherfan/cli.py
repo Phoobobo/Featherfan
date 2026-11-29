@@ -1,0 +1,118 @@
+"""Send operator requests to the local coordinator, or open one independent module."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+MODULES = ("chuanmen", "zhangluo", "shaohua")
+ACTIONS = {
+    "order": "Open an order for a configured pane",
+    "show": "Display the saved order",
+    "note": "Record a discussion or review note",
+    "propose": "Ask the worker to propose a plan",
+    "plan": "Save a revised plan",
+    "approve": "Approve and dispatch a particular plan revision",
+    "handoff": "Hand an order to another configured target",
+    "result": "Collect the worker's plan or result",
+    "accept": "Accept a reviewed result",
+}
+
+
+def parser():
+    app = argparse.ArgumentParser(prog="featherfan", description="游手好闲 · Featherfan")
+    app.add_argument("--version", action="version", version="Featherfan 0.1.0")
+    commands = app.add_subparsers(dest="action", required=True)
+    for mod, detail in zip(MODULES, ("stateless pane communication", "local coordinator", "Dots bridge")):
+        commands.add_parser(mod, help=detail, add_help=False)
+    for action, detail in ACTIONS.items():
+        cmd = commands.add_parser(action, help=detail, description=detail)
+        if action == "order":
+            cmd.add_argument("target", help="operator-configured Chuanmen alias")
+            cmd.add_argument("brief", help="work to discuss")
+            cmd.add_argument("--id", help="stable request ID for retries")
+        else:
+            cmd.add_argument("id")
+        if action in ("plan", "note"):
+            cmd.add_argument("text")
+        if action == "handoff":
+            cmd.add_argument("target")
+            cmd.add_argument("--reason", required=True)
+        if action in ("approve", "propose", "plan", "handoff", "accept"):
+            cmd.add_argument("--revision", type=int, required=True, help="revision returned by show")
+    return app
+
+
+def module_program(name):
+    checkout = Path(__file__).resolve().parents[2]
+    adjacent = checkout / "bin" / name
+    if (checkout / "modules").is_dir() and adjacent.is_file():
+        return str(adjacent)
+    return shutil.which(name)
+
+
+def request(action, args):
+    name = args.id if args.id is not None else str(uuid4())
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
+        raise ValueError("invalid order id")
+    url = urlsplit(os.environ.get("FEATHERFAN_ZHANGLUO_URL", "http://127.0.0.1:47231"))
+    if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}
+            or url.username is not None or url.password is not None
+            or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("FEATHERFAN_ZHANGLUO_URL must be a numeric HTTP loopback origin")
+    path = "/v1/orders"
+    payload = {}
+    if action == "order":
+        payload = {"id": name, "target": args.target, "brief": args.brief}
+    else:
+        path += "/" + name
+        if action != "show":
+            path += "/" + action
+        if hasattr(args, "revision"):
+            payload["revision"] = args.revision
+        if action == "plan":
+            payload["plan"] = args.text
+        elif action == "note":
+            payload["note"] = args.text
+        elif action == "handoff":
+            payload.update(target=args.target, reason=args.reason)
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("SUPERBOT_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=60)
+    try:
+        method = "GET" if action == "show" else "POST"
+        connection.request(method, path, None if method == "GET" else json.dumps(payload), headers)
+        response = connection.getresponse()
+        body = json.loads(response.read())
+        if not isinstance(body, dict):
+            raise ValueError("coordinator returned an invalid response")
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        return 0 if 200 <= response.status < 300 else 1
+    finally:
+        connection.close()
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if args and args[0] in MODULES:
+            exe = module_program(args[0])
+            if not exe:
+                raise ValueError("install the optional " + args[0] + " module first")
+            os.execv(exe, [exe, *args[1:]])
+        options = parser().parse_args(args)
+        return request(options.action, options)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
