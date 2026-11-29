@@ -144,7 +144,8 @@ export class Orders {
     this.checkDispatch(first, phase)
 
     const target = this.allowedTarget(actor, first.target)
-    const observed = await this.transport.status(target)
+    const reviewedDestination = phase === 'execute' ? proposalDestination(first) : undefined
+    const observed = await this.dispatchStatus(target, reviewedDestination)
     if (!observed.ready || !settled(observed)) {
       throw new UserError('target-not-ready', `Target is ${observed.state} and is unavailable for dispatch`)
     }
@@ -161,6 +162,7 @@ export class Orders {
 
       const previous = { state: order.state, assignment: order.assignment, result: order.result, observation: order.observation }
       this.clearAssignment(order)
+      const { backend, pane_id } = reviewedDestination ?? observed
       const assignment: OrderAssignment = {
         id: randomBytes(16).toString('hex'),
         orderId: order.id,
@@ -168,8 +170,8 @@ export class Orders {
         target,
         revision: order.revision,
         phase,
-        backend: observed.backend,
-        pane_id: observed.pane_id,
+        backend,
+        pane_id,
         at: this.timestamp(),
       }
       const prompt = promptFor(order, assignment)
@@ -272,6 +274,20 @@ export class Orders {
     }
   }
 
+  private async dispatchStatus(target: string, reviewedDestination?: Destination): Promise<TargetStatus> {
+    let observed: TargetStatus
+    try {
+      observed = await this.transport.status(target, reviewedDestination)
+    } catch (error) {
+      if (reviewedDestination && error instanceof ChuanmenRefusal && error.code === 'target_changed') {
+        throw proposalTargetChanged()
+      }
+      throw error
+    }
+    if (reviewedDestination && !sameDestination(reviewedDestination, observed)) throw proposalTargetChanged()
+    return observed
+  }
+
   private checkDestination(assignment: OrderAssignment, actual: Destination): void {
     if (!sameDestination(assignment, actual)) {
       throw new UserError('target-changed', 'The configured target no longer resolves to the assigned pane')
@@ -372,6 +388,24 @@ function settled(status: TargetStatus): boolean {
 
 function sameDestination(a: Destination, b: Destination): boolean {
   return a.backend === b.backend && a.pane_id === b.pane_id
+}
+
+function proposalDestination(order: Order): Destination | undefined {
+  const proposal = order.history.find((entry) => entry.revision === order.revision && entry.event === 'proposal_received')
+  if (!proposal) return undefined
+  const assignment = proposal.data?.assignment ?? proposal.data?.result
+  if (
+    !assignment?.backend || !assignment.pane_id || assignment.phase !== 'plan'
+    || assignment.orderId !== order.id || assignment.owner !== order.owner
+    || assignment.target !== order.target || assignment.revision !== order.revision - 1
+  ) {
+    throw new UserError('proposal-destination-missing', 'Save or collect a new plan before approving this revision')
+  }
+  return { backend: assignment.backend, pane_id: assignment.pane_id }
+}
+
+function proposalTargetChanged(): UserError {
+  return new UserError('target-changed', 'The target no longer resolves to the pane that proposed this revision. Review a new plan or hand off the order.')
 }
 
 function promptFor(order: Order, assignment: OrderAssignment): string {

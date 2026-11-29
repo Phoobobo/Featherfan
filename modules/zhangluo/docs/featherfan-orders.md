@@ -26,7 +26,7 @@ featherfan zhangluo order propose --id task-17 --revision 0
 featherfan zhangluo order result --id task-17
 ```
 
-Poll `result` until it returns `planned`, then read the saved plan and revision. Use `note` followed by `propose` to ask the worker for a revision, or use `plan --revision N --plan TEXT` to save a human-authored plan. Every plan revision advances the revision number. Approval applies only to the specific current revision.
+Poll `result` until it returns `planned`, then read the saved plan and revision. Use `note` followed by `propose` to ask the worker for a revision, or use `plan --revision N --plan TEXT` to save a human-authored plan. Every plan revision advances the revision number. Approval applies only to the specific current revision. A worker-proposed revision can execute only on the backend and pane that produced it. If the configured alias changes, review and approve a new plan or hand off the order.
 
 ```sh
 featherfan zhangluo order approve --id task-17 --revision 1

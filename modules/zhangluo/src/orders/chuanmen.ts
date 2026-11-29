@@ -8,6 +8,8 @@ const prewriteRefusals = new Map([
   ['target_not_ready', 'The configured worker is unavailable to receive a prompt'],
   ['target_changed', 'The target no longer resolves to the assigned pane'],
   ['unsafe_prompt', 'Chuanmen refused the prompt before sending it'],
+  ['agent_mismatch', 'Chuanmen could not confirm the configured worker is in the pane'],
+  ['self_target', 'Chuanmen refused to send into its own pane'],
 ])
 
 export interface Destination {

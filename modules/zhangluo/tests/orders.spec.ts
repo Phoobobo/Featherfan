@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { startHttp } from '../src/http.js'
+import type { Destination } from '../src/orders/chuanmen.js'
 import type { Order } from '../src/orders/service.js'
 import { Runtime } from '../src/runtime.js'
 import { doneEvent } from './bac-event.js'
@@ -29,15 +30,26 @@ function fixtureTransport(dir: string) {
   const sentFile = path.join(dir, 'sent.json')
   const captureFile = path.join(dir, 'capture.txt')
   const stateFile = path.join(dir, 'process-state')
+  const destinationsFile = path.join(dir, 'destinations.json')
+  const refusalFile = path.join(dir, 'send-refusal')
+  const destinations: Record<string, Destination> = {
+    alpha: { backend: 'rex', pane_id: 'pane-alpha' },
+    beta: { backend: 'herdr', pane_id: 'w1:p1' },
+  }
+  fs.writeFileSync(destinationsFile, JSON.stringify(destinations))
+  fs.writeFileSync(refusalFile, '')
   fs.writeFileSync(bin, `#!${process.execPath}
 const fs = require('node:fs')
 const [command, target, ...args] = process.argv.slice(2)
-const backend = target === 'alpha' ? 'rex' : 'herdr'
-const pane_id = target === 'alpha' ? 'pane-alpha' : 'w1:p1'
+const { backend, pane_id } = JSON.parse(fs.readFileSync(${JSON.stringify(destinationsFile)}, 'utf8'))[target]
 const response = { ok: true, target, backend, pane_id }
+function refuse(code) {
+  fs.writeSync(1, JSON.stringify({ ...response, ok: false, error: { code } }))
+  process.exit(1)
+}
 if (command !== 'status' || args.length) {
   if (args[args.indexOf('--expect-backend') + 1] !== backend || args[args.indexOf('--expect-pane') + 1] !== pane_id) {
-    process.exit(1)
+    refuse('target_changed')
   }
 }
 if (command === 'status') {
@@ -45,6 +57,8 @@ if (command === 'status') {
   response.ready = response.state === 'idle'
 }
 if (command === 'send') {
+  const refusal = fs.readFileSync(${JSON.stringify(refusalFile)}, 'utf8')
+  if (refusal) refuse(refusal)
   if (Array.from(args[0]).length > 8192 || args[0].includes('\\n')) process.exit(1)
   fs.appendFileSync(${JSON.stringify(sentFile)}, JSON.stringify({ target, text: args[0] }) + '\\n')
 }
@@ -56,6 +70,11 @@ process.stdout.write(JSON.stringify(response))
     bin,
     state: (value: string) => fs.writeFileSync(stateFile, value),
     capture: (value: string) => fs.writeFileSync(captureFile, value),
+    route: (alias: string, destination: Destination) => {
+      destinations[alias] = destination
+      fs.writeFileSync(destinationsFile, JSON.stringify(destinations))
+    },
+    refuseSend: (code: string) => fs.writeFileSync(refusalFile, code),
     sent: () => fs.existsSync(sentFile) ? fs.readFileSync(sentFile, 'utf8').trim().split('\n')
       .map((line) => JSON.parse(line) as { target: string; text: string }) : [],
   }
@@ -204,6 +223,79 @@ describe('Zhangluo orders', () => {
         .rejects.toMatchObject({ code: 'live-required' })
       expect(fixture.sent()).toEqual([])
       expect(runtime.orders.get('operator', 'local').state).toBe('planned')
+    } finally {
+      runtime.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('pins a persisted worker proposal to its backend and pane until a new plan is reviewed', async () => {
+    const dir = tempDir()
+    const fixture = fixtureTransport(dir)
+    const opts = { dir, adapter: 'fake' as const, allowLive: true, orders: { targets: ['alpha', 'beta'], bin: fixture.bin } }
+    const operator = 'operator'
+    const id = 'pinned-proposal'
+    const original = new Runtime(opts)
+    try {
+      original.orders.create(operator, { id, target: 'alpha', brief: 'Check the fixture' })
+      const proposal = await original.orders.dispatch(operator, id, { revision: 0 }, 'plan')
+      fixture.capture(receipt(proposal.assignment?.id, 'Read the fixture in the planning workspace.'))
+      expect(await original.orders.collect(operator, id)).toMatchObject({ state: 'planned', revision: 1 })
+      original.orders.note(operator, id, { note: 'Reviewed the proposed scope' })
+    } finally {
+      original.close()
+    }
+
+    const reopened = new Runtime(opts)
+    try {
+      fixture.route('alpha', { backend: 'herdr', pane_id: 'pane-alpha' })
+      await expect(reopened.orders.dispatch(operator, id, { revision: 1 }, 'execute'))
+        .rejects.toMatchObject({ code: 'target-changed' })
+      fixture.route('alpha', { backend: 'rex', pane_id: 'pane-new' })
+      await expect(reopened.orders.dispatch(operator, id, { revision: 1 }, 'execute'))
+        .rejects.toMatchObject({ code: 'target-changed' })
+      expect(fixture.sent()).toHaveLength(1)
+      expect(reopened.orders.get(operator, id)).toMatchObject({ state: 'planned', revision: 1 })
+
+      reopened.orders.plan(operator, id, { revision: 1, plan: 'Read the fixture in the newly selected workspace.' })
+      const manual = await reopened.orders.dispatch(operator, id, { revision: 2 }, 'execute')
+      expect(manual.assignment).toMatchObject({ phase: 'execute', backend: 'rex', pane_id: 'pane-new' })
+      fixture.capture(receipt(manual.assignment?.id, 'Fixture checked.'))
+      expect(await reopened.orders.collect(operator, id)).toMatchObject({ state: 'review' })
+
+      reopened.orders.handoff(operator, id, { revision: 2, target: 'beta', reason: 'Ask the review worker for a follow-up plan' })
+      const nextProposal = await reopened.orders.dispatch(operator, id, { revision: 3 }, 'plan')
+      fixture.capture(receipt(nextProposal.assignment?.id, 'Confirm the checked fixture.'))
+      expect(await reopened.orders.collect(operator, id)).toMatchObject({ state: 'planned', revision: 4 })
+      const approved = await reopened.orders.dispatch(operator, id, { revision: 4 }, 'execute')
+      expect(approved.assignment).toMatchObject({ phase: 'execute', backend: 'herdr', pane_id: 'w1:p1' })
+    } finally {
+      reopened.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('releases the assignment after a definitive Chuanmen foreground or self-target refusal', async () => {
+    const dir = tempDir()
+    const fixture = fixtureTransport(dir)
+    const runtime = new Runtime({ dir, adapter: 'fake', allowLive: true, orders: { targets: ['alpha'], bin: fixture.bin } })
+    try {
+      runtime.orders.create('operator', { id: 'local', target: 'alpha', brief: 'Check the fixture' })
+      runtime.orders.plan('operator', 'local', { revision: 0, plan: 'Read the fixture' })
+      for (const code of ['agent_mismatch', 'self_target']) {
+        fixture.refuseSend(code)
+        await expect(runtime.orders.dispatch('operator', 'local', { revision: 1 }, 'execute'))
+          .rejects.toMatchObject({ code })
+        const order = runtime.orders.get('operator', 'local')
+        expect(order.state).toBe('planned')
+        expect(order.assignment).toBeUndefined()
+        expect(order.history.at(-1)?.event).toBe('dispatch_refused')
+      }
+      expect(fixture.sent()).toHaveLength(0)
+      fixture.refuseSend('')
+      expect(await runtime.orders.dispatch('operator', 'local', { revision: 1 }, 'execute'))
+        .toMatchObject({ state: 'dispatched' })
+      expect(fixture.sent()).toHaveLength(1)
     } finally {
       runtime.close()
       fs.rmSync(dir, { recursive: true, force: true })
