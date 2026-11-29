@@ -76,7 +76,24 @@ GROK_BOX_BOTTOM = re.compile(r"╰─+.*╯")
 GROK_SPECIAL_EDITOR = re.compile(
     r"\b(?:run shell|save memory|editing queued|multiline)\b", re.IGNORECASE
 )
-GROK_PERMISSION = wrapped_pattern(r"yes, proceed[^\0]{0,1024}?no, reject")
+# Ordinary instructions in the transcript can contain any of these words.
+# Match rendered rows and controls, including titles broken across rows.
+GROK_PICKER = wrapped_pattern(
+    r"^select a model\n(?:[─━]+\n)*"
+    r"(?:[0-9]+[.)]|[>›❯○◉●]|\([○◉●]\))[^\S\n]+\S"
+)
+GROK_PERMISSION = wrapped_pattern(
+    r"^(?:(?:[0-9]+[.)]?|[>›❯]) (?:\([○◉●•]\) )?)?"
+    r"(?:yes, proceed|allow once)\n(?:[0-9]+[.)]? [^\n\0]+\n){0,8}"
+    r"(?:(?:[0-9]+[.)]?|[>›❯]) (?:\([○◉●•]\) )?)?"
+    r"(?:no, reject(?: \(type to add feedback\))?|reject once)$"
+)
+GROK_PRIVACY = wrapped_pattern(r"^help improve grok(?: \[opt out\] \[opt in\])?$")
+GROK_DIALOG_CONTROLS = wrapped_pattern(
+    r"^(?:up/down to navigate(?: ·| \|)? enter to select|"
+    r"enter:[ \t]*(?:submit|confirm|continue|select|accept))$"
+)
+GROK_DIALOGS = (GROK_PICKER, GROK_PERMISSION, GROK_PRIVACY, GROK_DIALOG_CONTROLS)
 PI_USAGE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+")
 PI_BORDER = re.compile(r"─+")
 PI_BUSY = re.compile(
@@ -424,8 +441,8 @@ def dialog_visible(
         if (echo and index == echo.start)
         or (index not in echo and lines[index].strip())
     )
-    if agent == "grok" and GROK_PERMISSION.search(visible):
-        return True
+    if agent == "grok":
+        return any(pattern.search(visible) for pattern in GROK_DIALOGS)
     return bool(DIALOG.search(visible))
 
 

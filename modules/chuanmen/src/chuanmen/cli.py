@@ -264,12 +264,14 @@ def rex_write(target: Target, text: str) -> None:
 def interactive_readiness(
     state: str, screen: str, agent: str, editor: GrokEditor | None
 ) -> dict:
-    status = readiness(state, screen, agent)
-    if agent == "grok" and status["ready"]:
-        status["ready"] = (
-            editor is not None and editor.empty and not dialog_visible(screen, agent=agent)
-        )
-    return status
+    if agent != "grok":
+        return readiness(state, screen, agent)
+    if state not in {"working", "blocked", "error"} and dialog_visible(screen, agent=agent):
+        state = "blocked"
+    return {
+        "state": state,
+        "ready": state in {"idle", "done"} and editor is not None and editor.empty,
+    }
 
 
 def check_interactive_prompt(text: str, agent: str) -> None:

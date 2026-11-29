@@ -53,7 +53,24 @@ def grok_screen(prompt=""):
     )
 
 def long_grok_picker():
-    return "Select a mo\ndel\n" + "".join(f"  {i}. Model {i}\n" for i in range(1, 96))
+    return "│ Sel │\n│ ect a mo │\n│ del │\n" + "".join(f"  {i}. Model {i}\n" for i in range(1, 96))
+
+def grok_help_transcript():
+    older = "You can select a model later.\n" + "".join(
+        f"Ordinary history row {i}\n" for i in range(1, 21)
+    )
+    if mode == "after_grok_older_help":
+        return older
+    return older + (
+        "Select a model\n"
+        "You can opt out again in settings.\n"
+        "Enter to select\n"
+        "The dialog says to press Enter to select the value.\n"
+        "Say yes, proceed with review or no, reject it with feedback.\n"
+    )
+
+def grok_permission():
+    return "1 (●) Yes, pro\nceed\n2 (○) No, rej\nect (type to add feedback)\n"
 
 def capture():
     writes = Path(os.environ["STUB_WRITES"])
@@ -74,6 +91,8 @@ def capture():
             prompt = prompt.replace("  ", " ", 1)
         if agent == "grok":
             editor = grok_screen(prompt)
+            if mode in {"after_grok_older_help", "after_grok_help_transcript"}:
+                editor = grok_help_transcript() + editor
         elif agent == "pi":
             editor = "─" * 80 + "\n" + prompt + "\n" + "─" * 80 + "\n/tmp/peer\n0.0%/128k (auto)"
         else:
@@ -93,7 +112,7 @@ def capture():
         if mode == "after_multiple_hard_wraps":
             return "│ Sel │\n│ ect a m │\n│ o │\n│ del │\n  1. Default\n  2. Advanced"
         if mode == "after_grok_permission":
-            return "Yes, pro\nceed\nNo, rej\nect (type to add feedback)\n" + editor
+            return grok_permission() + editor
         if mode == "after_grok_loses_editor":
             return "Waiting on an unfamiliar surface\n" + prompt
         if mode == "after_grok_relocated":
@@ -134,6 +153,12 @@ def capture():
             return grok_screen("> Please finish my draft.")
         if mode == "grok_long_picker":
             return long_grok_picker() + grok_screen()
+        if mode == "grok_permission":
+            return grok_permission() + grok_screen()
+        if mode == "grok_privacy":
+            return "Help improve Grok      [Opt out] [Opt in]\n" + grok_screen()
+        if mode in {"after_grok_older_help", "after_grok_help_transcript"}:
+            return grok_help_transcript() + grok_screen()
         return grok_screen()
     if agent == "pi":
         return "response one\nresponse two\n" + "─" * 80 + "\n\n─\n\n─\n/tmp/peer\n0.0%/128k (auto)"
@@ -447,6 +472,30 @@ class ChuanmenTest(unittest.TestCase):
                     result = self.call("send", "writer", prompt, code=1)
                     self.assertEqual(result["error"]["code"], "submission_unconfirmed")
                     self.assertEqual(self.sent(), [[backend, pane, prompt]])
+
+    def test_grok_distinguishes_picker_structure_from_transcript_and_echo(self) -> None:
+        prompt = "Select a model"
+        for backend, key in (("rex", "\r"), ("herdr", "enter")):
+            for style, mode in (
+                ("prefix_hidden", "after_grok_older_help"),
+                ("minimal_slash", "after_grok_help_transcript"),
+            ):
+                with self.subTest(backend=backend, style=style):
+                    pane = self.target(backend, "grok")
+                    self.writes.unlink(missing_ok=True)
+                    self.env.update(STUB_MODE=mode, STUB_GROK_STYLE=style)
+                    self.assertTrue(self.call("status", "writer")["ready"])
+                    self.call("send", "writer", prompt)
+                    self.assertEqual(self.sent(), [[backend, pane, prompt], [backend, pane, key]])
+                    self.writes.unlink()
+                    for dialog in ("grok_long_picker", "grok_permission", "grok_privacy"):
+                        self.env["STUB_MODE"] = dialog
+                        status = self.call("status", "writer")
+                        self.assertEqual(status["state"], "blocked")
+                        self.assertFalse(status["ready"])
+                        result = self.call("send", "writer", prompt, code=1)
+                        self.assertEqual(result["error"]["code"], "target_not_ready")
+                        self.assertFalse(self.writes.exists())
 
     def test_grok_leaves_human_drafts_and_ambiguous_markers_untouched(self) -> None:
         for backend in ("rex", "herdr"):
