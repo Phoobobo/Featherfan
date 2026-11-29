@@ -47,6 +47,9 @@ def pane_config(monkeypatch, tmp_path):
         "assert os.environ['HC_SOCKET'] == '/isolated/hc.sock'\n"
         "assert os.environ['HERDR_SOCKET_PATH'] == '/isolated/herdr.sock'\n"
         "assert os.environ['REX_SERVER'] == 'fixture-rex'\n"
+        "assert os.environ['REX_BLOCK'] == 'block:caller-rex'\n"
+        "assert os.environ['HERDR_PANE_ID'] == 'w1:pA'\n"
+        "assert os.environ['HC_TERMINAL_ID'] == 'term-caller-hc'\n"
         f"assert os.environ['FEATHERFAN_PANES'] == {str(pane_file)!r}\n"
         f"with Path({str(argv_log)!r}).open('a') as log:\n"
         "    print(json.dumps(sys.argv[1:]), file=log)\n"
@@ -62,6 +65,9 @@ def pane_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HC_SOCKET", "/isolated/hc.sock")
     monkeypatch.setenv("HERDR_SOCKET_PATH", "/isolated/herdr.sock")
     monkeypatch.setenv("REX_SERVER", "fixture-rex")
+    monkeypatch.setenv("REX_BLOCK", "block:caller-rex")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:pA")
+    monkeypatch.setenv("HC_TERMINAL_ID", "term-caller-hc")
     monkeypatch.setenv(
         "FEATHERFAN_CHUANMEN_ACCESS", '{"writer":["send","status"],"reviewer":["read"]}'
     )
@@ -175,7 +181,7 @@ async def test_chuanmen_requires_oauth_scope_and_per_alias_permission(tmp_path, 
             assert (await tool(client, token, name, **args))["isError"]
         assert not log.exists()
         assert not any(name.startswith("zhangluo_") for name in available)
-        literal = '--flag; $(echo "never executed")\n继续'
+        literal = '--flag; $(echo "never executed") 继续'
         sent = await tool(client, token, "chuanmen_send", target="writer", text=literal)
         assert sent["structuredContent"] == {
             "ok": True,
@@ -193,6 +199,50 @@ async def test_chuanmen_requires_oauth_scope_and_per_alias_permission(tmp_path, 
         ["read", "reviewer", "--lines", "22"],
         ["status", "writer"],
     ]
+
+
+async def test_chuanmen_send_counts_unicode_code_points(tmp_path, monkeypatch):
+    log = pane_config(monkeypatch, tmp_path)
+    maximum = "📝" * 8_192
+    async with running_app(tmp_path) as (client, _, _, _):
+        token = (await login(client, scope=SCOPES))["access_token"]
+        available = await tools(client, token)
+        schema = available["chuanmen_send"]["inputSchema"]["properties"]["text"]
+        assert schema["maxLength"] == 8_192
+        accepted = await tool(client, token, "chuanmen_send", target="writer", text=maximum)
+        assert not accepted.get("isError")
+        denied = await tool(client, token, "chuanmen_send", target="writer", text=maximum + "x")
+        assert denied["isError"]
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["send", "writer", maximum]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "limit", "arguments", "endpoint"),
+    [
+        ("zhangluo_order", "brief", 2_000, {"target": "writer"}, "/v1/orders"),
+        ("zhangluo_plan", "plan", 4_000, {"revision": 0}, "/v1/orders/memo/plan"),
+    ],
+)
+async def test_zhangluo_text_uses_utf16_code_units(
+    tmp_path, monkeypatch, name, field, limit, arguments, endpoint
+):
+    calls = coordinator(monkeypatch)
+    maximum = "📝" * (limit // 2)
+    async with running_app(tmp_path) as (client, _, _, _):
+        token = (await login(client, scope=SCOPES))["access_token"]
+        available = await tools(client, token)
+        schema = available[name]["inputSchema"]["properties"][field]
+        assert schema["maxLength"] == limit
+        assert "UTF-16 code units" in schema["description"]
+        denied = await tool(client, token, name, id="memo", **arguments, **{field: maximum + "x"})
+        assert denied["isError"]
+        assert not calls
+        accepted = await tool(client, token, name, id="memo", **arguments, **{field: maximum})
+        assert not accepted.get("isError")
+    method, path, body = calls[-1]
+    assert (method, path, body[field]) == ("POST", endpoint, maximum)
 
 
 async def test_chuanmen_read_only_grant_hides_send_and_status(tmp_path, monkeypatch):

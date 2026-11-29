@@ -19,9 +19,18 @@ if TYPE_CHECKING:
 
 PaneAlias = Annotated[str, Field(pattern=PANE_ALIAS)]
 OrderName = Annotated[str, Field(pattern=ORDER_NAME)]
-OrderText = Annotated[str, Field(min_length=1, max_length=12000)]
-ShortOrderText = Annotated[str, Field(min_length=1, max_length=2000)]
-PaneText = Annotated[str, Field(min_length=1, max_length=16000)]
+SHORT_ORDER_LIMIT = 2_000
+PLAN_LIMIT = 4_000
+ShortOrderText = Annotated[
+    str,
+    Field(
+        min_length=1, max_length=SHORT_ORDER_LIMIT, description="At most 2,000 UTF-16 code units."
+    ),
+]
+PlanText = Annotated[
+    str, Field(min_length=1, max_length=PLAN_LIMIT, description="At most 4,000 UTF-16 code units.")
+]
+PaneText = Annotated[str, Field(min_length=1, max_length=8_192)]
 Revision = Annotated[int, Field(ge=0, le=2**53 - 1, strict=True)]
 RequestId = Annotated[str, Field(pattern=r"^req_[0-9a-f]{32}$")]
 
@@ -33,6 +42,14 @@ def _text(value: str) -> str:
         raise ToolError("Text must contain valid Unicode.") from None
     if not value.strip() or "\x00" in value:
         raise ToolError("Text must be nonempty and cannot contain NUL.")
+    return value
+
+
+def _order_text(value: str, limit: int) -> str:
+    # JavaScript String.length includes two code units for each non-BMP character.
+    value = _text(value)
+    if len(value.encode("utf-16-le")) // 2 > limit:
+        raise ToolError(f"Text must contain at most {limit:,} UTF-16 code units.")
     return value
 
 
@@ -79,9 +96,13 @@ def register_chuanmen_tools(mcp: FastMCP, chuanmen: Chuanmen) -> None:
 
 def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBackend) -> None:
     @_tool(mcp)
-    async def zhangluo_order(id: OrderName, target: OrderName, brief: OrderText) -> dict[str, Any]:
+    async def zhangluo_order(
+        id: OrderName, target: OrderName, brief: ShortOrderText
+    ) -> dict[str, Any]:
         """Create a draft order for an authorized target. Use a stable id for this order."""
-        return await zhangluo.order(id, "create", target=target, brief=_text(brief))
+        return await zhangluo.order(
+            id, "create", target=target, brief=_order_text(brief, SHORT_ORDER_LIMIT)
+        )
 
     @_tool(mcp, read_only=True)
     async def zhangluo_refresh(id: OrderName) -> dict[str, Any]:
@@ -89,9 +110,11 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
         return await zhangluo.order(id)
 
     @_tool(mcp)
-    async def zhangluo_plan(id: OrderName, plan: OrderText, revision: Revision) -> dict[str, Any]:
+    async def zhangluo_plan(id: OrderName, plan: PlanText, revision: Revision) -> dict[str, Any]:
         """Save a written plan on the current revision and return it for user review."""
-        return await zhangluo.order(id, "plan", plan=_text(plan), revision=revision)
+        return await zhangluo.order(
+            id, "plan", plan=_order_text(plan, PLAN_LIMIT), revision=revision
+        )
 
     @_tool(mcp)
     async def zhangluo_propose(id: OrderName, revision: Revision) -> dict[str, Any]:
@@ -116,7 +139,7 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
     @_tool(mcp)
     async def zhangluo_note(id: OrderName, note: ShortOrderText) -> dict[str, Any]:
         """Add a note to an order."""
-        return await zhangluo.order(id, "note", note=_text(note))
+        return await zhangluo.order(id, "note", note=_order_text(note, SHORT_ORDER_LIMIT))
 
     @_tool(mcp)
     async def zhangluo_handoff(
@@ -124,7 +147,11 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
     ) -> dict[str, Any]:
         """Hand off an order to an authorized target with the user's approval."""
         return await zhangluo.order(
-            id, "handoff", target=target, revision=revision, reason=_text(reason)
+            id,
+            "handoff",
+            target=target,
+            revision=revision,
+            reason=_order_text(reason, SHORT_ORDER_LIMIT),
         )
 
     @_tool(mcp, scopes=(OPERATE_SCOPE, "events:read", "messages:reply"))
