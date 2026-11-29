@@ -99,7 +99,10 @@ elif name == "hc":
     else:
         raise RuntimeError(args)
 elif name == "herdr":
-    assert len(args) >= 3 and args[2] == pane
+    if args[:2] == ["pane", "process-info"]:
+        assert args == ["pane", "process-info", "--pane", pane]
+    else:
+        assert len(args) >= 3 and args[2] == pane
     if args[:2] == ["agent", "get"]:
         val = {"result": {"agent": {
             "pane_id": pane, "agent": agent, "agent_status": "idle",
@@ -146,7 +149,7 @@ class ChuanmenTest(unittest.TestCase):
             self.env[f"{name.upper()}_BIN_PATH"] = str(path)
 
     def target(self, backend: str, agent: str = "codex") -> str:
-        pane = {"rex": REX_BLOCK, "hc": "t1b", "herdr": "w1:p1"}[backend]
+        pane = {"rex": REX_BLOCK, "hc": "t1b", "herdr": "wA:pZ"}[backend]
         config = {"backend": backend, "pane": pane, "agent": agent}
         if backend == "rex":
             config["session"] = REX_SESSION

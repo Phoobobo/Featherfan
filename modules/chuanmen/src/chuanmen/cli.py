@@ -32,7 +32,7 @@ UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PANE_IDS = {
     "rex": re.compile(r"block:" + UUID),
     "hc": HC_ID_RE,
-    "herdr": re.compile(r"w[0-9]+:p[0-9]+"),
+    "herdr": re.compile(r"w[0-9A-HJKMNP-TV-Z]+:p[0-9A-HJKMNP-TV-Z]+"),
 }
 REX_SESSION = re.compile(r"session:" + UUID)
 TERMINAL = "com.superlogical.terminal."
@@ -289,7 +289,7 @@ def herdr_identity(herdr: str, target: Target) -> tuple[int, str]:
             "agent_mismatch",
             "Herdr could not confirm the configured agent in the exact pane",
         )
-    process = herdr_json(herdr, ["pane", "process-info", target.pane], "process_info")
+    process = herdr_json(herdr, ["pane", "process-info", "--pane", target.pane], "process_info")
     if process.get("pane_id") != target.pane:
         raise PeerError("target_unavailable", "Herdr did not return the exact pane")
     foreground = process.get("foreground_processes")
