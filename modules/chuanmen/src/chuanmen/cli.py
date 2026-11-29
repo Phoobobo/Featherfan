@@ -12,10 +12,11 @@ from pathlib import Path
 from .bac.peer import (
     AGENT_IDENTITIES,
     HC_ID_RE,
+    GrokEditor,
     PeerError,
     backend_command,
     dialog_visible,
-    grok_editor_ready,
+    grok_editor,
     json_object,
     line_count,
     matches_app,
@@ -37,6 +38,12 @@ PANE_IDS = {
 }
 REX_SESSION = re.compile(r"session:" + UUID)
 TERMINAL = "com.superlogical.terminal."
+# Rex's VT formatter uses CRLF for physical rows. SGR and the OSC sequences
+# for palette, colors, and hyperlinks have no effect on the cell positions.
+REX_VT_STYLES = re.compile(
+    r"\x1b\[[0-9:;]*m|\x1b\](?:4|8|10|11|12);[^\x00-\x1f\x7f]*(?:\x07|\x1b\\)"
+)
+REX_VT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 COMMANDS = [
     "chuanmen send ALIAS TEXT",
     "chuanmen read ALIAS [--lines N]",
@@ -200,7 +207,7 @@ def rex_identity(target: Target) -> tuple[dict, str, bool]:
     return foreground, state, reported
 
 
-def rex_capture(target: Target) -> str:
+def rex_capture(target: Target, *, vt: bool = False) -> str:
     rex = backend_command("REX_BIN_PATH", "rex")
     assert target.session is not None
     return run_backend(
@@ -212,10 +219,33 @@ def rex_capture(target: Target) -> str:
             target.session,
             "-b",
             target.pane,
-            "--trim",
+            *(["--format", "vt"] if vt else ["--trim"]),
         ],
         "rex capture",
+        preserve_newlines=vt,
     )
+
+
+def rex_grok_screen(target: Target) -> tuple[str, dict]:
+    size = rex_api(target, "size")
+    rows = size.get("rows")
+    columns = size.get("columns")
+    if type(rows) is not int or rows < 1 or type(columns) is not int or columns < 1:
+        raise PeerError("invalid_response", "Rex did not return a valid screen size")
+    capture = rex_capture(target, vt=True)
+    # Only a standalone LF is added by the CLI. A final CRLF still starts
+    # another physical row. Plain capture removes blank rows at the end.
+    if capture.endswith("\n") and not capture.endswith("\r\n"):
+        capture = capture[:-1]
+    physical = capture.split("\r\n")
+    screen = [REX_VT_STYLES.sub("", row) for row in physical[-rows:]]
+    if (
+        len(physical) < rows
+        or any(REX_VT_CONTROL.search(row) for row in screen)
+        or rex_api(target, "size") != size
+    ):
+        raise PeerError("target_not_ready", "Rex could not confirm the visible screen")
+    return "\n".join(screen) + "\n", size
 
 
 def rex_raw_input(target: Target) -> bool:
@@ -231,21 +261,35 @@ def rex_write(target: Target, text: str) -> None:
         )
 
 
-def interactive_readiness(state: str, screen: str, agent: str) -> dict:
+def interactive_readiness(
+    state: str, screen: str, agent: str, editor: GrokEditor | None
+) -> dict:
     status = readiness(state, screen, agent)
     if agent == "grok" and status["ready"]:
-        status["ready"] = grok_editor_ready(screen) and not dialog_visible(screen, agent=agent)
+        status["ready"] = (
+            editor is not None and editor.empty and not dialog_visible(screen, agent=agent)
+        )
     return status
+
+
+def check_interactive_prompt(text: str, agent: str) -> None:
+    if agent == "grok" and text != text.strip():
+        raise PeerError("unsafe_prompt", "Grok prompt edge whitespace cannot be verified")
 
 
 def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict:
     foreground, state, reported = rex_identity(target)
-    screen = rex_capture(target)
     if action == "read":
+        screen = rex_capture(target)
         # The CLI capture can resolve block IDs after a pane moves. Return only exact-scope reads.
         rex_api(target, "process")
         return {"text": tail_lines(screen, lines)}
-    status = interactive_readiness(state, screen, target.agent)
+    if target.agent == "grok":
+        screen, size = rex_grok_screen(target)
+        editor = grok_editor(screen)
+    else:
+        screen, size, editor = rex_capture(target), None, None
+    status = interactive_readiness(state, screen, target.agent, editor)
     if status["ready"]:
         status["ready"] = rex_raw_input(target)
     if action == "status":
@@ -255,6 +299,7 @@ def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict
             "target_not_ready", f"the configured Rex agent is {status['state']}"
         )
     assert text is not None
+    check_interactive_prompt(text, target.agent)
     rex_write(target, text)
     try:
         next_foreground, next_state, _ = rex_identity(target)
@@ -262,7 +307,22 @@ def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict
             next_foreground["pid"] != foreground["pid"]
             or next_state in {"working", "blocked", "error"}
             or (reported and next_state not in {"idle", "done"})
-            or dialog_visible(rex_capture(target), agent=target.agent, typed_prompt=text)
+        ):
+            raise PeerError(
+                "submission_unconfirmed", "Rex input changed after the prompt was typed"
+            )
+        if target.agent == "grok":
+            after_typing, after_size = rex_grok_screen(target)
+        else:
+            after_typing, after_size = rex_capture(target), None
+        if (
+            after_size != size
+            or dialog_visible(
+                after_typing,
+                agent=target.agent,
+                typed_prompt=text,
+                previous_grok_editor=editor,
+            )
             or not rex_raw_input(target)
         ):
             raise PeerError(
@@ -312,17 +372,26 @@ def herdr_identity(herdr: str, target: Target) -> tuple[int, str]:
     )
 
 
+def herdr_screen(herdr: str, target: Target, action: str, lines: int) -> str:
+    if action == "read":
+        options = ["--source", "recent-unwrapped", "--lines", str(lines)]
+    elif target.agent == "grok":
+        # The detection source uses the active screen height even if the user
+        # has scrolled the UI back into history.
+        options = ["--source", "detection"]
+    else:
+        options = ["--source", "visible", "--lines", str(lines)]
+    return run_backend([herdr, "pane", "read", target.pane, *options], "herdr read")
+
+
 def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> dict:
     herdr = backend_command("HERDR_BIN_PATH", "herdr")
     pid, state = herdr_identity(herdr, target)
-    source = "recent-unwrapped" if action == "read" else "visible"
-    screen = run_backend(
-        [herdr, "pane", "read", target.pane, "--source", source, "--lines", str(lines)],
-        "herdr read",
-    )
+    screen = herdr_screen(herdr, target, action, lines)
     if action == "read":
         return {"text": tail_lines(screen, lines)}
-    status = interactive_readiness(state, screen, target.agent)
+    editor = grok_editor(screen) if target.agent == "grok" else None
+    status = interactive_readiness(state, screen, target.agent, editor)
     if action == "status":
         return status
     if not status["ready"]:
@@ -330,26 +399,21 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
             "target_not_ready", f"the configured Herdr agent is {status['state']}"
         )
     assert text is not None
+    check_interactive_prompt(text, target.agent)
     run_backend([herdr, "pane", "send-text", target.pane, text], "herdr send-text")
     try:
         next_pid, next_state = herdr_identity(herdr, target)
-        after_typing = run_backend(
-            [
-                herdr,
-                "pane",
-                "read",
-                target.pane,
-                "--source",
-                "visible",
-                "--lines",
-                str(lines),
-            ],
-            "herdr read",
-        )
+        after_typing = herdr_screen(herdr, target, "send", lines)
         if (
             next_pid != pid
             or next_state in {"working", "blocked", "error"}
-            or dialog_visible(after_typing, agent=target.agent, typed_prompt=text)
+            or (target.agent == "grok" and next_state not in {"idle", "done"})
+            or dialog_visible(
+                after_typing,
+                agent=target.agent,
+                typed_prompt=text,
+                previous_grok_editor=editor,
+            )
         ):
             raise PeerError(
                 "submission_unconfirmed",

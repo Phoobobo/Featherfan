@@ -34,23 +34,26 @@ if mode == "shell":
 
 def grok_screen(prompt=""):
     # Synthetic layouts from Grok's prompt_widget, render.rs and minimal live.rs.
-    style = os.environ.get("STUB_GROK_STYLE", "fullscreen")
+    style = os.environ.get("STUB_GROK_STYLE", "prefix_hidden")
     rows = prompt.split("\n")
-    marker = "> " if style == "legacy" else "❯ "
-    if style == "prefix_hidden":
-        marker = ""
+    marker = {"legacy": "> ", "fullscreen": "❯ "}.get(style, "")
     rows[0] = marker + rows[0]
     if style.startswith("minimal"):
         hint = "ctrl+o transcript" if style == "minimal_ctrl_o" else "/transcript"
-        return "minimal · /help\n" + "\n".join(rows) + "\nModel X · 12K / 100K (12%) · " + hint
+        footer = "Run shell command" if style == "minimal_bash" else "Model X · 12K / 100K (12%)"
+        return "minimal · /help\n" + "\n".join(rows) + "\n" + footer + " · " + hint
     if style == "unknown":
         return "\n".join(rows)
     body = "\n".join("│ " + row.ljust(75) + " │" for row in rows)
     extra_status = "sample-project │ Model X │ 12% ctx\n" if style == "legacy" else ""
+    label = "Save memory note" if style == "hidden_remember" else "Model X"
     return (
         "╭" + "─" * 77 + "╮\n" + body + "\n"
-        "╰─ Model X " + "─" * 67 + "╯\n" + extra_status + "Ctrl+x:shortcuts"
+        "╰─ " + label + " " + "─" * (74 - len(label)) + "╯\n" + extra_status + "Ctrl+x:shortcuts"
     )
+
+def long_grok_picker():
+    return "Select a mo\ndel\n" + "".join(f"  {i}. Model {i}\n" for i in range(1, 96))
 
 def capture():
     writes = Path(os.environ["STUB_WRITES"])
@@ -58,11 +61,17 @@ def capture():
         prompt = json.loads(writes.read_text().splitlines()[0])[2]
         if mode in {"after_wrapped_echo", "after_wrapped_dialog"}:
             first, rest = prompt.split(" select", 1)
-            prompt = first + "\n  select" + rest
+            prompt = first + ("\nselect" if agent == "grok" else "\n  select") + rest
         if mode == "after_hard_wrapped_echo":
-            prompt = prompt.replace("select", "sel\n  ect", 1)
+            prompt = prompt.replace("select", "sel\nect" if agent == "grok" else "sel\n  ect", 1)
         if mode == "after_inline_dialog":
             prompt += "    Enter to select"
+        if mode == "after_extra_arrow":
+            prompt = "> " + prompt
+        if mode == "after_missing_echo_char":
+            prompt = prompt[1:]
+        if mode == "after_replaced_whitespace":
+            prompt = prompt.replace("  ", " ", 1)
         if agent == "grok":
             editor = grok_screen(prompt)
         elif agent == "pi":
@@ -79,12 +88,20 @@ def capture():
             return "Select a mo\ndel\n  1. Default\n  2. Advanced"
         if mode == "after_hard_wrapped_picker_with_echo":
             return "Select a mo\ndel\n  1. Default\n  2. Advanced\n" + editor
+        if mode == "after_long_grok_picker":
+            return long_grok_picker() + editor
         if mode == "after_multiple_hard_wraps":
             return "│ Sel │\n│ ect a m │\n│ o │\n│ del │\n  1. Default\n  2. Advanced"
         if mode == "after_grok_permission":
             return "Yes, pro\nceed\nNo, rej\nect (type to add feedback)\n" + editor
         if mode == "after_grok_loses_editor":
             return "Waiting on an unfamiliar surface\n" + prompt
+        if mode == "after_grok_relocated":
+            return "\n".join("  " + line for line in editor.split("\n"))
+        if mode == "after_grok_unfamiliar_overlay":
+            return "Choose a profile.\n  1. Work\n  2. Personal\n" + editor
+        if mode == "after_grok_metrics":
+            return editor.replace("12K / 100K (12%)", "13K / 100K (13%)")
         if mode == "after_replaced_editor":
             return "› Select a model\n  1. Default\n  2. Advanced"
         if mode == "after_no_footer":
@@ -109,6 +126,14 @@ def capture():
     if mode == "wrapped_codex_prompt_marker":
         return "response\n› First draft row\n  › Ask Codex to do anything\n ? for shortcuts"
     if agent == "grok":
+        if mode == "grok_legacy_draft":
+            return grok_screen("> ")
+        if mode == "grok_modern_draft":
+            return grok_screen("❯ ")
+        if mode == "grok_human_draft":
+            return grok_screen("> Please finish my draft.")
+        if mode == "grok_long_picker":
+            return long_grok_picker() + grok_screen()
         return grok_screen()
     if agent == "pi":
         return "response one\nresponse two\n" + "─" * 80 + "\n\n─\n\n─\n/tmp/peer\n0.0%/128k (auto)"
@@ -117,8 +142,27 @@ def capture():
 if name == "rex":
     assert args.pop(0) == "--autostart=false"
     if args[0] == "capture":
-        assert args == ["capture", "-s", session, "-b", pane, "--trim"]
-        print(capture())
+        assert args[:5] == ["capture", "-s", session, "-b", pane]
+        if args[5:] == ["--trim"]:
+            print(capture())
+        else:
+            assert args[5:] == ["--format", "vt"] and agent == "grok"
+            current = capture().split("\n")
+            assert len(current) <= 110
+            history = ["previous transcript"]
+            if mode == "after_with_scrollback":
+                history += long_grok_picker().splitlines()
+            # Ghostty VT preserves CRLF row boundaries, while the Rex CLI
+            # appends a standalone LF only if the VT output lacks one.
+            end_padding = 0 if mode == "after_vt_last_row_used" else 3
+            current = [""] * (110 - end_padding - len(current)) + current + [""] * end_padding
+            if mode == "after_vt_cursor_move" and Path(os.environ["STUB_WRITES"]).exists():
+                current[-1] = "\x1b[1;1H"
+            for i, row in enumerate(current):
+                if row:
+                    current[i] = "\x1b[38;2;100;120;140m" + row + "\x1b[0m"
+            vt = "\r\n".join(history + current)
+            sys.stdout.buffer.write((vt if vt.endswith("\n") else vt + "\n").encode())
         raise SystemExit(0)
     assert args[:4] == ["api", "call", "-s", session]
     method = args[4].removeprefix("com.superlogical.terminal.")
@@ -133,6 +177,10 @@ if name == "rex":
         }]}
     elif method == "input_mode":
         val = {"echo": False, "canonical": False}
+    elif method == "size":
+        assert agent == "grok"
+        submitted = Path(os.environ["STUB_WRITES"]).exists()
+        val = {"columns": 79, "rows": 109 if mode == "after_grok_resize" and submitted else 110}
     elif method == "write":
         data = data["args"]["data"]
         with open(os.environ["STUB_WRITES"], "a") as file:
@@ -169,6 +217,9 @@ elif name == "herdr":
     elif args[:2] == ["pane", "process-info"]:
         val = {"result": {"process_info": {"pane_id": pane, "foreground_processes": [process]}}}
     elif args[:2] == ["pane", "read"]:
+        if agent == "grok":
+            assert args[3:] in (["--source", "detection"],
+                                ["--source", "recent-unwrapped", "--lines", "80"])
         print(capture())
         raise SystemExit(0)
     elif args[1] in {"send-text", "send-keys"}:
@@ -334,11 +385,10 @@ class ChuanmenTest(unittest.TestCase):
         prompt = "Explain how to select a model"
         for backend, key in (("rex", "\r"), ("herdr", "enter")):
             for style, mode in (
-                ("fullscreen", "after_echo"),
-                ("legacy", "after_wrapped_echo"),
                 ("prefix_hidden", "after_echo"),
+                ("prefix_hidden", "after_hard_wrapped_echo"),
                 ("minimal_ctrl_o", "after_wrapped_echo"),
-                ("minimal_slash", "after_echo"),
+                ("minimal_slash", "after_grok_metrics"),
             ):
                 with self.subTest(backend=backend, style=style):
                     self.writes.unlink(missing_ok=True)
@@ -353,9 +403,12 @@ class ChuanmenTest(unittest.TestCase):
         prompt = "Explain how to select a model"
         for backend in ("rex", "herdr"):
             for style, mode in (
-                ("fullscreen", "after_hard_wrapped_picker_with_echo"),
+                ("prefix_hidden", "after_hard_wrapped_picker_with_echo"),
+                ("prefix_hidden", "after_long_grok_picker"),
                 ("minimal_slash", "after_grok_permission"),
-                ("fullscreen", "after_grok_loses_editor"),
+                ("prefix_hidden", "after_grok_loses_editor"),
+                ("prefix_hidden", "after_grok_relocated"),
+                ("prefix_hidden", "after_grok_unfamiliar_overlay"),
             ):
                 with self.subTest(backend=backend, style=style, mode=mode):
                     self.writes.unlink(missing_ok=True)
@@ -369,6 +422,83 @@ class ChuanmenTest(unittest.TestCase):
                 self.env.update(STUB_MODE="after_echo", STUB_GROK_STYLE="unknown")
                 result = self.call("send", "writer", "Please review.", code=1)
                 self.assertEqual(result["error"]["code"], "target_not_ready")
+                self.assertFalse(self.writes.exists())
+
+    def test_grok_hidden_prefix_preserves_the_literal_echo(self) -> None:
+        for backend, key in (("rex", "\r"), ("herdr", "enter")):
+            for style in ("prefix_hidden", "minimal_slash"):
+                for prompt in ("> Please review", "❯ Please review", "Keep  two spaces"):
+                    with self.subTest(backend=backend, style=style, prompt=prompt):
+                        pane = self.target(backend, "grok")
+                        self.writes.unlink(missing_ok=True)
+                        self.env.update(STUB_MODE="after_echo", STUB_GROK_STYLE=style)
+                        self.call("send", "writer", prompt)
+                        self.assertEqual(
+                            self.sent(), [[backend, pane, prompt], [backend, pane, key]]
+                        )
+            for mode, prompt in (
+                ("after_extra_arrow", "Please review"),
+                ("after_missing_echo_char", "> Please review"),
+                ("after_replaced_whitespace", "Keep  two spaces"),
+            ):
+                with self.subTest(backend=backend, mode=mode):
+                    self.writes.unlink(missing_ok=True)
+                    self.env["STUB_MODE"] = mode
+                    result = self.call("send", "writer", prompt, code=1)
+                    self.assertEqual(result["error"]["code"], "submission_unconfirmed")
+                    self.assertEqual(self.sent(), [[backend, pane, prompt]])
+
+    def test_grok_leaves_human_drafts_and_ambiguous_markers_untouched(self) -> None:
+        for backend in ("rex", "herdr"):
+            self.target(backend, "grok")
+            for style, mode in (
+                ("fullscreen", "after_echo"),
+                ("legacy", "after_echo"),
+                ("prefix_hidden", "grok_legacy_draft"),
+                ("minimal_slash", "grok_modern_draft"),
+                ("prefix_hidden", "grok_human_draft"),
+                ("prefix_hidden", "grok_long_picker"),
+                ("minimal_bash", "after_echo"),
+                ("hidden_remember", "after_echo"),
+            ):
+                with self.subTest(backend=backend, style=style, mode=mode):
+                    self.env.update(STUB_MODE=mode, STUB_GROK_STYLE=style)
+                    self.assertFalse(self.call("status", "writer")["ready"])
+                    result = self.call("send", "writer", "Please review", code=1)
+                    self.assertEqual(result["error"]["code"], "target_not_ready")
+                    self.assertFalse(self.writes.exists())
+        for prompt in (" Please review", "Please review ", "\u00a0Please review"):
+            with self.subTest(prompt=prompt):
+                self.env.update(STUB_MODE="after_echo", STUB_GROK_STYLE="prefix_hidden")
+                result = self.call("send", "writer", prompt, code=1)
+                self.assertEqual(result["error"]["code"], "unsafe_prompt")
+                self.assertFalse(self.writes.exists())
+
+    def test_rex_grok_uses_current_rows_and_refuses_resize(self) -> None:
+        pane = self.target("rex", "grok")
+        prompt = "Please review"
+        self.env["STUB_GROK_STYLE"] = "prefix_hidden"
+        for mode in ("after_with_scrollback", "after_vt_last_row_used"):
+            with self.subTest(mode=mode):
+                self.writes.unlink(missing_ok=True)
+                self.env["STUB_MODE"] = mode
+                self.assertTrue(self.call("status", "writer")["ready"])
+                self.call("send", "writer", prompt)
+                self.assertEqual(self.sent(), [["rex", pane, prompt], ["rex", pane, "\r"]])
+        for mode in ("after_grok_resize", "after_vt_cursor_move"):
+            with self.subTest(mode=mode):
+                self.writes.unlink(missing_ok=True)
+                self.env["STUB_MODE"] = mode
+                result = self.call("send", "writer", prompt, code=1)
+                self.assertEqual(result["error"]["code"], "submission_unconfirmed")
+                self.assertEqual(self.sent(), [["rex", pane, prompt]])
+
+    def test_grok_visible_prefix_can_still_be_read(self) -> None:
+        for backend in ("rex", "herdr"):
+            with self.subTest(backend=backend):
+                self.target(backend, "grok")
+                self.env["STUB_GROK_STYLE"] = "fullscreen"
+                self.assertIn("❯", self.call("read", "writer")["text"])
                 self.assertFalse(self.writes.exists())
 
     def test_rejects_controls_dialogs_busy_and_shell_without_typing(self) -> None:

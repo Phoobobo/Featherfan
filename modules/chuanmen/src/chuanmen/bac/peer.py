@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 
 AGENT_RE = re.compile(r"[a-z][a-z0-9_.+\-]{0,31}")
@@ -72,6 +73,9 @@ GROK_MINIMAL_INFO = re.compile(
 )
 GROK_BOX_TOP = re.compile(r"╭─+.*╮")
 GROK_BOX_BOTTOM = re.compile(r"╰─+.*╯")
+GROK_SPECIAL_EDITOR = re.compile(
+    r"\b(?:run shell|save memory|editing queued|multiline)\b", re.IGNORECASE
+)
 GROK_PERMISSION = wrapped_pattern(r"yes, proceed[^\0]{0,1024}?no, reject")
 PI_USAGE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+")
 PI_BORDER = re.compile(r"─+")
@@ -108,16 +112,18 @@ def run_backend(
     env: dict[str, str] | None = None,
     check: bool = True,
     timeout: int = 20,
+    preserve_newlines: bool = False,
 ) -> str:
+    stdin_data = stdin.encode("utf-8") if preserve_newlines and stdin is not None else stdin
     try:
         result = subprocess.run(
             argv,
-            input=stdin,
+            input=stdin_data,
             stdin=subprocess.DEVNULL if stdin is None else None,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=not preserve_newlines,
+            encoding=None if preserve_newlines else "utf-8",
+            errors=None if preserve_newlines else "replace",
             timeout=timeout,
             check=False,
             env=env,
@@ -132,6 +138,8 @@ def run_backend(
         raise PeerError("backend_unavailable", f"{name} could not be run") from exc
     if check and result.returncode:
         raise PeerError("backend_failed", f"{name} rejected the operation")
+    if isinstance(result.stdout, bytes):
+        return result.stdout.decode("utf-8", errors="replace")
     return result.stdout
 
 
@@ -226,53 +234,122 @@ def echo_end(lines: list[str], prompt: str) -> int | None:
     return None
 
 
-def grok_editor(lines: list[str]) -> tuple[range, list[str]] | None:
+@dataclass(frozen=True)
+class GrokEditor:
+    span: range
+    body: tuple[str, ...]
+    frame: tuple[object, ...]
+    above: tuple[str, ...]
+    inset: str | None
+
+    @property
+    def empty(self) -> bool:
+        # Grok's decorative arrow is configurable. In a plain snapshot a bare
+        # arrow could be a draft typed in a prefix-hidden editor.
+        return len(self.body) == 1 and not self.body[0].strip(" ")
+
+
+def grok_editor(screen: str) -> GrokEditor | None:
     """Find Grok's ordinary editor using the layouts rendered by its TUI."""
+    physical = screen.removesuffix("\n").split("\n")
+    lines = screen.rstrip().split("\n")
+    bottom_padding = len(physical) - len(lines)
+    inset = None
     # Fullscreen uses a rounded prompt widget and the ordinary pane shortcut
     # bar. Minimal mode places a borderless editor between its status and info rows.
-    if GROK_SHORTCUTS.search(lines[-1]):
+    if shortcuts := GROK_SHORTCUTS.search(lines[-1]):
         for end in range(len(lines) - 2, max(0, len(lines) - 5), -1):
-            if not GROK_BOX_BOTTOM.fullmatch(lines[end].strip()):
+            bottom = lines[end].strip(" ")
+            if not GROK_BOX_BOTTOM.fullmatch(bottom):
                 continue
+            # A narrow box may clip the label that identifies a special mode.
+            if len(bottom) < 24 or GROK_SPECIAL_EDITOR.search(bottom):
+                return None
             start = end
+            indent = len(lines[end]) - len(lines[end].lstrip(" "))
+            left = " " * indent + "│"
             while (
                 start
-                and lines[start - 1].strip().startswith("│")
-                and lines[start - 1].strip().endswith("│")
+                and lines[start - 1].startswith(left)
+                and lines[start - 1].rstrip(" ").endswith("│")
             ):
                 start -= 1
             if (
                 start == end
                 or not start
-                or not GROK_BOX_TOP.fullmatch(lines[start - 1].strip())
+                or not lines[start - 1].startswith(" " * indent + "╭")
+                or not GROK_BOX_TOP.fullmatch(lines[start - 1].strip(" "))
             ):
                 return None
-            body = [line.strip()[1:-1].strip() for line in lines[start:end]]
+            body = tuple(line.rstrip(" ")[len(left) : -1] for line in lines[start:end])
+            boundary = start - 1
+            frame = (
+                "box",
+                bottom_padding,
+                indent,
+                lines[boundary].rstrip(" "),
+                len(bottom),
+                tuple(lines[end + 1 : -1]),
+                shortcuts[0].strip().lower(),
+            )
             break
         else:
             return None
-    elif GROK_MINIMAL_INFO.search(lines[-1].strip()):
+    elif info := GROK_MINIMAL_INFO.search(lines[-1].strip()):
+        if GROK_SPECIAL_EDITOR.search(lines[-1]):
+            return None
         end = len(lines) - 1
         for index in reversed(range(end - 1)):
             if GROK_MINIMAL_STATUS.fullmatch(lines[index].strip()):
                 start = index + 1
-                body = [line.strip() for line in lines[start:end]]
+                body = tuple(lines[start:end])
+                boundary = index
+                frame = ("minimal", bottom_padding, lines[index], info[0].lower())
+                # The minimal renderer aligns the entire live region, including
+                # the hidden-prefix editor, with its status row.
+                inset = lines[index][: len(lines[index]) - len(lines[index].lstrip(" "))]
                 break
         else:
             return None
     else:
         return None
 
-    # The renderer uses ❯, or > on its legacy console. The prefix is configurable.
-    first = body[0]
-    if first in {"❯", ">"} or first.startswith(("❯ ", "> ")):
-        body[0] = first[1:].lstrip()
-    return range(start, end), body
+    above = tuple(line for line in lines[:boundary] if line.strip())
+    return GrokEditor(range(start, end), body, frame, above, inset)
 
 
-def grok_editor_ready(screen: str) -> bool:
-    editor = grok_editor(screen.rstrip().split("\n"))
-    return editor is not None and not any(editor[1])
+def grok_echo(screen: str, previous: GrokEditor | None, prompt: str) -> range:
+    editor = grok_editor(screen)
+    if (
+        previous is None
+        or not previous.empty
+        or editor is None
+        or editor.frame != previous.frame
+    ):
+        return range(0)
+    # Growth can displace transcript rows. An insertion or replacement could
+    # be another UI taking focus while the old editor is still on-screen.
+    lost = len(previous.above) - len(editor.above)
+    if not 0 <= lost <= len(editor.body) - len(previous.body):
+        return range(0)
+    if editor.above not in (previous.above[lost:], previous.above[: len(editor.above)]):
+        return range(0)
+
+    # The preceding blank editor proved no visible prefix. The first nonblank
+    # character is input, including an arrow. Grok uses a fixed left inset and
+    # splits a single input line into successive visual rows.
+    inset = editor.inset
+    if inset is None:
+        inset = " " * (len(editor.body[0]) - len(editor.body[0].lstrip(" ")))
+    remaining = prompt
+    for row in editor.body:
+        if not row.startswith(inset):
+            return range(0)
+        content = row[len(inset) :].rstrip(" ")
+        if not content or not remaining.startswith(content):
+            return range(0)
+        remaining = remaining[len(content) :].removeprefix(" ")
+    return editor.span if not remaining else range(0)
 
 
 def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
@@ -298,13 +375,6 @@ def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
                 ):
                     return range(start, end)
             break
-    elif agent == "grok":
-        editor = grok_editor(lines)
-        if editor is not None:
-            span, body = editor
-            count = echo_end(body, prompt)
-            if count is not None and not any(body[count:]):
-                return span[:count]
     elif agent == "pi":
         # Pi ends its editor with a rule followed by the working directory and usage.
         end = len(lines) - 3
@@ -324,20 +394,27 @@ def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
 
 
 def dialog_visible(
-    screen: str, *, agent: str = "", typed_prompt: str | None = None
+    screen: str,
+    *,
+    agent: str = "",
+    typed_prompt: str | None = None,
+    previous_grok_editor: GrokEditor | None = None,
 ) -> bool:
     lines = screen.rstrip().split("\n")
-    echo = (
-        composer_echo(lines, agent, typed_prompt)
-        if typed_prompt is not None
-        else range(0)
-    )
-    if typed_prompt is not None and agent == "grok" and not echo:
-        # An idle process can own a picker. Require evidence Enter will reach the editor.
-        return True
+    echo = range(0)
+    if typed_prompt is not None:
+        if agent == "grok":
+            echo = grok_echo(screen, previous_grok_editor, typed_prompt)
+            if not echo:
+                # An idle process can own a picker. Require evidence Enter will reach the editor.
+                return True
+        else:
+            echo = composer_echo(lines, agent, typed_prompt)
     recent = [
         index for index, line in enumerate(lines) if line.strip() and index not in echo
-    ][-16:]
+    ]
+    if agent != "grok":
+        recent = recent[-16:]
     if not recent:
         return False
     # Keep a boundary so text on opposite sides of the echo cannot form a match.
