@@ -15,6 +15,7 @@ from .bac.peer import (
     PeerError,
     backend_command,
     dialog_visible,
+    grok_editor_ready,
     json_object,
     line_count,
     matches_app,
@@ -230,6 +231,13 @@ def rex_write(target: Target, text: str) -> None:
         )
 
 
+def interactive_readiness(state: str, screen: str, agent: str) -> dict:
+    status = readiness(state, screen, agent)
+    if agent == "grok" and status["ready"]:
+        status["ready"] = grok_editor_ready(screen) and not dialog_visible(screen, agent=agent)
+    return status
+
+
 def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict:
     foreground, state, reported = rex_identity(target)
     screen = rex_capture(target)
@@ -237,7 +245,7 @@ def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict
         # The CLI capture can resolve block IDs after a pane moves. Return only exact-scope reads.
         rex_api(target, "process")
         return {"text": tail_lines(screen, lines)}
-    status = readiness(state, screen, target.agent)
+    status = interactive_readiness(state, screen, target.agent)
     if status["ready"]:
         status["ready"] = rex_raw_input(target)
     if action == "status":
@@ -314,7 +322,7 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
     )
     if action == "read":
         return {"text": tail_lines(screen, lines)}
-    status = readiness(state, screen, target.agent)
+    status = interactive_readiness(state, screen, target.agent)
     if action == "status":
         return status
     if not status["ready"]:

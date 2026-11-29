@@ -26,17 +26,30 @@ SHELLS = {
     "pwsh",
     "cmd",
 }
-DIALOG = re.compile(
+
+
+def wrapped_pattern(pattern: str) -> re.Pattern[str]:
+    # Letter runs in these patterns are literal UI text. A screen row can break
+    # between letters as well as between words, without changing the prompt.
+    return re.compile(
+        re.sub(
+            r"(?<=[a-z])(?=[a-z])",
+            lambda _: r"(?:[ \t]*\n[ \t]*)?",
+            pattern.replace(" ", r"\s+"),
+        ),
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+
+DIALOG = wrapped_pattern(
     r"hooks? needs? review|t trust all|continue without trusting|"
     r"trust this folder\?|do you trust the (?:contents of this directory|files in this folder)\?|"
-    r"enter (?:submit|confirm|continue|to select)|"
+    r"enter(?::| )(?:submit|confirm|continue|(?:to )?select|accept)|"
     r"(?:to answer|\? [0-9]+ questions?)\s*$|"
     r"(?:allow|approve) (?:this|once|always)|"
     r"\b(?:opt in|opt out|help improve grok)\b|"
-    r"\b(?:up/down to navigate|enter to select|select a model)\b",
-    re.IGNORECASE | re.MULTILINE,
+    r"\b(?:up/down to navigate|enter to select|select a model)\b"
 )
-WRAPPED_DIALOG = re.compile(DIALOG.pattern.replace(" ", r"\s+"), DIALOG.flags)
 CODEX_EMPTY_COMPOSERS = {"", "Ask Codex to do anything", "Ask a follow-up question"}
 CODEX_CONTEXT = (
     r"(?:Context [0-9]{1,3}% used|[0-9]{1,3}% (?:context )?left)"
@@ -52,6 +65,14 @@ CODEX_FOOTER = re.compile(
     rf"(?:← for agents · )?\? for shortcuts(?:(?:  +| · ){CODEX_CONTEXT})?)",
     re.IGNORECASE,
 )
+GROK_SHORTCUTS = re.compile(r"(?:^|\s)ctrl\+[.x]:shortcuts(?:\s|$)", re.IGNORECASE)
+GROK_MINIMAL_STATUS = re.compile(r"minimal · (?:.* · )?/help", re.IGNORECASE)
+GROK_MINIMAL_INFO = re.compile(
+    r"(?:^| · )(?:ctrl\+o transcript|/transcript)$", re.IGNORECASE
+)
+GROK_BOX_TOP = re.compile(r"╭─+.*╮")
+GROK_BOX_BOTTOM = re.compile(r"╰─+.*╯")
+GROK_PERMISSION = wrapped_pattern(r"yes, proceed[^\0]{0,1024}?no, reject")
 PI_USAGE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+")
 PI_BORDER = re.compile(r"─+")
 PI_BUSY = re.compile(
@@ -205,6 +226,55 @@ def echo_end(lines: list[str], prompt: str) -> int | None:
     return None
 
 
+def grok_editor(lines: list[str]) -> tuple[range, list[str]] | None:
+    """Find Grok's ordinary editor using the layouts rendered by its TUI."""
+    # Fullscreen uses a rounded prompt widget and the ordinary pane shortcut
+    # bar. Minimal mode places a borderless editor between its status and info rows.
+    if GROK_SHORTCUTS.search(lines[-1]):
+        for end in range(len(lines) - 2, max(0, len(lines) - 5), -1):
+            if not GROK_BOX_BOTTOM.fullmatch(lines[end].strip()):
+                continue
+            start = end
+            while (
+                start
+                and lines[start - 1].strip().startswith("│")
+                and lines[start - 1].strip().endswith("│")
+            ):
+                start -= 1
+            if (
+                start == end
+                or not start
+                or not GROK_BOX_TOP.fullmatch(lines[start - 1].strip())
+            ):
+                return None
+            body = [line.strip()[1:-1].strip() for line in lines[start:end]]
+            break
+        else:
+            return None
+    elif GROK_MINIMAL_INFO.search(lines[-1].strip()):
+        end = len(lines) - 1
+        for index in reversed(range(end - 1)):
+            if GROK_MINIMAL_STATUS.fullmatch(lines[index].strip()):
+                start = index + 1
+                body = [line.strip() for line in lines[start:end]]
+                break
+        else:
+            return None
+    else:
+        return None
+
+    # The renderer uses ❯, or > on its legacy console. The prefix is configurable.
+    first = body[0]
+    if first in {"❯", ">"} or first.startswith(("❯ ", "> ")):
+        body[0] = first[1:].lstrip()
+    return range(start, end), body
+
+
+def grok_editor_ready(screen: str) -> bool:
+    editor = grok_editor(screen.rstrip().split("\n"))
+    return editor is not None and not any(editor[1])
+
+
 def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
     # Exclude only a complete echo in a recognized editor. Leave other occurrences,
     # including dialog text elsewhere on the same screen, available to the guard.
@@ -228,6 +298,13 @@ def composer_echo(lines: list[str], agent: str, prompt: str) -> range:
                 ):
                     return range(start, end)
             break
+    elif agent == "grok":
+        editor = grok_editor(lines)
+        if editor is not None:
+            span, body = editor
+            count = echo_end(body, prompt)
+            if count is not None and not any(body[count:]):
+                return span[:count]
     elif agent == "pi":
         # Pi ends its editor with a rule followed by the working directory and usage.
         end = len(lines) - 3
@@ -255,6 +332,9 @@ def dialog_visible(
         if typed_prompt is not None
         else range(0)
     )
+    if typed_prompt is not None and agent == "grok" and not echo:
+        # An idle process can own a picker. Require evidence Enter will reach the editor.
+        return True
     recent = [
         index for index, line in enumerate(lines) if line.strip() and index not in echo
     ][-16:]
@@ -262,11 +342,14 @@ def dialog_visible(
         return False
     # Keep a boundary so text on opposite sides of the echo cannot form a match.
     visible = "\n".join(
-        "\0" if index in echo else lines[index]
+        "\0" if echo and index == echo.start else lines[index].strip(" \t│")
         for index in range(recent[0], len(lines))
+        if (echo and index == echo.start)
+        or (index not in echo and lines[index].strip())
     )
-    pattern = WRAPPED_DIALOG if typed_prompt is not None else DIALOG
-    return bool(pattern.search(visible))
+    if agent == "grok" and GROK_PERMISSION.search(visible):
+        return True
+    return bool(DIALOG.search(visible))
 
 
 def screen_status(screen: str, agent: str) -> str:

@@ -32,6 +32,26 @@ process = {"pid": pid, "name": "node" if agent == "pi" else agent}
 if mode == "shell":
     process = {"pid": 14, "name": "zsh"}
 
+def grok_screen(prompt=""):
+    # Synthetic layouts from Grok's prompt_widget, render.rs and minimal live.rs.
+    style = os.environ.get("STUB_GROK_STYLE", "fullscreen")
+    rows = prompt.split("\n")
+    marker = "> " if style == "legacy" else "❯ "
+    if style == "prefix_hidden":
+        marker = ""
+    rows[0] = marker + rows[0]
+    if style.startswith("minimal"):
+        hint = "ctrl+o transcript" if style == "minimal_ctrl_o" else "/transcript"
+        return "minimal · /help\n" + "\n".join(rows) + "\nModel X · 12K / 100K (12%) · " + hint
+    if style == "unknown":
+        return "\n".join(rows)
+    body = "\n".join("│ " + row.ljust(75) + " │" for row in rows)
+    extra_status = "sample-project │ Model X │ 12% ctx\n" if style == "legacy" else ""
+    return (
+        "╭" + "─" * 77 + "╮\n" + body + "\n"
+        "╰─ Model X " + "─" * 67 + "╯\n" + extra_status + "Ctrl+x:shortcuts"
+    )
+
 def capture():
     writes = Path(os.environ["STUB_WRITES"])
     if mode.startswith("after_") and writes.exists():
@@ -43,7 +63,9 @@ def capture():
             prompt = prompt.replace("select", "sel\n  ect", 1)
         if mode == "after_inline_dialog":
             prompt += "    Enter to select"
-        if agent == "pi":
+        if agent == "grok":
+            editor = grok_screen(prompt)
+        elif agent == "pi":
             editor = "─" * 80 + "\n" + prompt + "\n" + "─" * 80 + "\n/tmp/peer\n0.0%/128k (auto)"
         else:
             editor = "› " + prompt + "\n  ? for shortcuts"
@@ -53,6 +75,16 @@ def capture():
             return "Enter\n  to select\n" + editor
         if mode == "after_permission_dialog":
             return "Allow this command?\n  1. Allow once\n" + editor
+        if mode == "after_hard_wrapped_picker":
+            return "Select a mo\ndel\n  1. Default\n  2. Advanced"
+        if mode == "after_hard_wrapped_picker_with_echo":
+            return "Select a mo\ndel\n  1. Default\n  2. Advanced\n" + editor
+        if mode == "after_multiple_hard_wraps":
+            return "│ Sel │\n│ ect a m │\n│ o │\n│ del │\n  1. Default\n  2. Advanced"
+        if mode == "after_grok_permission":
+            return "Yes, pro\nceed\nNo, rej\nect (type to add feedback)\n" + editor
+        if mode == "after_grok_loses_editor":
+            return "Waiting on an unfamiliar surface\n" + prompt
         if mode == "after_replaced_editor":
             return "› Select a model\n  1. Default\n  2. Advanced"
         if mode == "after_no_footer":
@@ -76,6 +108,8 @@ def capture():
         return "response\n› Ask Codex to do anything\n  for shortcuts at the end\n ? for shortcuts"
     if mode == "wrapped_codex_prompt_marker":
         return "response\n› First draft row\n  › Ask Codex to do anything\n ? for shortcuts"
+    if agent == "grok":
+        return grok_screen()
     if agent == "pi":
         return "response one\nresponse two\n" + "─" * 80 + "\n\n─\n\n─\n/tmp/peer\n0.0%/128k (auto)"
     return "response one\nresponse two\n› Ask Codex to do anything\n ? for shortcuts"
@@ -281,6 +315,12 @@ class ChuanmenTest(unittest.TestCase):
                 ("after_permission_dialog", "Explain how to select a model"),
                 ("after_replaced_editor", "Select a model"),
                 ("after_no_footer", "Select a model"),
+                ("after_hard_wrapped_picker", "Please review."),
+                ("after_multiple_hard_wraps", "Please review."),
+                (
+                    "after_hard_wrapped_picker_with_echo",
+                    "Explain how to select a model",
+                ),
             ):
                 with self.subTest(backend=backend, mode=mode):
                     self.writes.unlink(missing_ok=True)
@@ -289,6 +329,47 @@ class ChuanmenTest(unittest.TestCase):
                     result = self.call("send", "writer", prompt, code=1)
                     self.assertEqual(result["error"]["code"], "submission_unconfirmed")
                     self.assertEqual(self.sent(), [[backend, pane, prompt]])
+
+    def test_grok_native_idle_and_recognized_composer_allow_send(self) -> None:
+        prompt = "Explain how to select a model"
+        for backend, key in (("rex", "\r"), ("herdr", "enter")):
+            for style, mode in (
+                ("fullscreen", "after_echo"),
+                ("legacy", "after_wrapped_echo"),
+                ("prefix_hidden", "after_echo"),
+                ("minimal_ctrl_o", "after_wrapped_echo"),
+                ("minimal_slash", "after_echo"),
+            ):
+                with self.subTest(backend=backend, style=style):
+                    self.writes.unlink(missing_ok=True)
+                    pane = self.target(backend, "grok")
+                    self.env.update(STUB_MODE=mode, STUB_GROK_STYLE=style)
+                    self.call("send", "writer", prompt)
+                    self.assertEqual(
+                        self.sent(), [[backend, pane, prompt], [backend, pane, key]]
+                    )
+
+    def test_grok_native_idle_does_not_override_dialog_or_missing_editor(self) -> None:
+        prompt = "Explain how to select a model"
+        for backend in ("rex", "herdr"):
+            for style, mode in (
+                ("fullscreen", "after_hard_wrapped_picker_with_echo"),
+                ("minimal_slash", "after_grok_permission"),
+                ("fullscreen", "after_grok_loses_editor"),
+            ):
+                with self.subTest(backend=backend, style=style, mode=mode):
+                    self.writes.unlink(missing_ok=True)
+                    pane = self.target(backend, "grok")
+                    self.env.update(STUB_MODE=mode, STUB_GROK_STYLE=style)
+                    result = self.call("send", "writer", prompt, code=1)
+                    self.assertEqual(result["error"]["code"], "submission_unconfirmed")
+                    self.assertEqual(self.sent(), [[backend, pane, prompt]])
+            with self.subTest(backend=backend, style="unknown"):
+                self.writes.unlink(missing_ok=True)
+                self.env.update(STUB_MODE="after_echo", STUB_GROK_STYLE="unknown")
+                result = self.call("send", "writer", "Please review.", code=1)
+                self.assertEqual(result["error"]["code"], "target_not_ready")
+                self.assertFalse(self.writes.exists())
 
     def test_rejects_controls_dialogs_busy_and_shell_without_typing(self) -> None:
         self.target("rex")
