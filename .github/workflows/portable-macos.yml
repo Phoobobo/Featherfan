@@ -1,0 +1,42 @@
+name: Featherfan macOS arm64 bundle
+on:
+  push:
+    branches: [trunk, 'feat/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.3'
+          enable-cache: false
+      - name: Build both versions
+        run: |
+          baseline=a83cc761c0c210a2eb0cafabbc0cbb5184f86d17
+          sh deploy/portable/build.sh "$baseline" "$RUNNER_TEMP/portable-a"
+          sh deploy/portable/build.sh HEAD "$RUNNER_TEMP/portable-b"
+      - name: Verify offline installation and normal upgrade with no toolchain on PATH
+        run: |
+          set -o pipefail
+          sh ci/check.sh portable "$RUNNER_TEMP"/portable-a/*.tar.gz "$RUNNER_TEMP"/portable-b/*.tar.gz \
+            | tee "$RUNNER_TEMP/portable-b/acceptance.txt"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: featherfan-darwin-arm64
+          path: ${{ runner.temp }}/portable-b/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: featherfan-darwin-arm64-upgrade-baseline
+          path: ${{ runner.temp }}/portable-a/
+          if-no-files-found: error

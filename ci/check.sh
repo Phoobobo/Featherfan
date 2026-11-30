@@ -2,6 +2,10 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
+if [ "${1:-}" = portable ]; then
+    shift
+    exec sh ci/check-portable.sh "$@"
+fi
 python=${FEATHERFAN_TEST_PYTHON:-python3}
 (cd modules/zhangluo && npm run check)
 featherfan --version

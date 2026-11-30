@@ -1,5 +1,7 @@
 # 把一台新机器交给 Featherfan
 
+Apple Silicon macOS 可以先看[预构建包路径](portable-macos.md)：不用装 Python、Node 或编译器，可并行安装和显式升级。以下 `sh setup` 仍是旧源码安装路径；两种路径都不替代最后的真实 GrokBot/Dots 验收。
+
 ## 直接交给安装 agent
 
 > 请在这台机器为当前用户安装 Phoobobo/Featherfan 的串门、张罗和捎话，使用仓库的 `sh setup` 和独立 profile，启用每日自动更新。按我选的 Rex、Herdr 或 Herdr Core 准备一个专用 worker；记录新建窗格的实际 ID，别名用 `ff-accept`。配好允许 GrokBot 使用的本机 runner 和张罗。如果我提供 Dots 的专用 HTTPS origin 和注册 callback，也准备 Shaohua 的 OAuth 配置。遇到宿主登录、Dot 授权或无本机 runner 时告诉我具体缺哪一步。只用这条窗格。在原对话报告实际版本 SHA、可执行文件路径、三模块检查、目标的就绪状态，以及 GrokBot 和 Dots 各自的连通证据。保留配置和凭据在本机。工单验收使用仓库的两张真人测试卡。
