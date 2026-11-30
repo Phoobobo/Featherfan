@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import TypeVar
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from .config import callback_origin, oauth_url
+
 from fastmcp.server.auth import OAuthProvider
 from mcp.server.auth.provider import (
     AccessToken,
@@ -78,7 +80,7 @@ class PersonalOAuth(OAuthProvider):
             raise ValueError("owner_key must contain at least 32 characters")
         if not client_id or not owner_user_id:
             raise ValueError("client_id and owner_user_id must not be empty")
-        base = self._safe_url(public_base_url)
+        base = oauth_url(public_base_url)
         if base.path not in ("", "/"):
             raise ValueError("public_base_url must be an origin without a path")
         self.base = public_base_url.rstrip("/")
@@ -91,16 +93,7 @@ class PersonalOAuth(OAuthProvider):
         self.scopes = [*self.SCOPES, *extra_scopes]
         self.on_revoke: Callable[[], Awaitable[None]] | None = None
         self._owner_digest = self._digest(owner_key)
-        self._redirect_origin = ""
-        if redirect_uri is not None:
-            redirect = self._safe_url(redirect_uri, allow_query=True)
-            host = redirect.hostname.encode("idna").decode("ascii")  # type: ignore[union-attr]
-            if not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
-                raise ValueError("redirect_uri must have a concrete callback hostname")
-            if ":" in host:
-                host = f"[{host}]"
-            port = f":{redirect.port}" if redirect.port is not None else ""
-            self._redirect_origin = f"{redirect.scheme}://{host}{port}"
+        self._redirect_origin = callback_origin(redirect_uri) if redirect_uri else ""
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._initialize()
@@ -117,28 +110,6 @@ class PersonalOAuth(OAuthProvider):
             ),
             revocation_options=RevocationOptions(enabled=True),
         )
-
-    @staticmethod
-    def _safe_url(value: str, *, allow_query: bool = False):
-        parsed = urlsplit(value)
-        local_http = parsed.scheme == "http" and parsed.hostname in (
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        )
-        if (
-            not parsed.hostname
-            or (parsed.scheme != "https" and not local_http)
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.fragment
-            or (parsed.query and not allow_query)
-            or any(character.isspace() for character in value)
-        ):
-            raise ValueError("URLs must use HTTPS (HTTP is allowed only on loopback)")
-        # Validate malformed ports at configuration time, before rendering CSP.
-        _ = parsed.port
-        return parsed
 
     @staticmethod
     def _digest(value: str) -> str:

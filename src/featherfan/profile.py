@@ -1,0 +1,88 @@
+"""Prepare a local operator profile without discovering panes or starting services."""
+import json
+import os
+from pathlib import Path
+import secrets
+import shlex
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+
+def write_env(path, values, *, unset=()):
+    with path.open("x", encoding="utf-8") as out:
+        os.fchmod(out.fileno(), 0o600)
+        for key in unset:
+            out.write(f"unset {key}\n")
+        for key, value in values.items():
+            out.write(f"export {key}={shlex.quote(str(value))}\n")
+
+
+def create_profile(options, module_program):
+    target = {"backend": options.backend, "pane": options.pane, "agent": options.agent}
+    if options.session:
+        target["session"] = options.session
+    if not 1 <= options.port <= 65535:
+        raise ValueError("choose a port between 1 and 65535")
+    if bool(options.dots_origin) != bool(options.dots_callback):
+        raise ValueError("supply both --dots-origin and --dots-callback to prepare Dots")
+    dots_port = options.dots_port if options.dots_port is not None else 8765
+    if options.dots_port is not None and not options.dots_origin:
+        raise ValueError("--dots-port requires --dots-origin and --dots-callback")
+    if options.dots_origin:
+        for url in (options.dots_origin, options.dots_callback):
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+                raise ValueError("use the HTTPS origin and exact HTTPS registration callback")
+        if not 1 <= dots_port <= 65535 or options.port == dots_port:
+            raise ValueError("choose a valid Shaohua port separate from the coordinator port")
+    chuanmen = module_program("chuanmen")
+    shaohua = module_program("shaohua") if options.dots_origin else None
+    if not chuanmen or (options.dots_origin and not shaohua):
+        raise ValueError("install the selected Featherfan modules before configuring the profile")
+
+    profile = options.dir.expanduser().absolute()
+    if os.path.lexists(profile):
+        raise ValueError("profile path already exists; reuse the profile or choose a new directory")
+    profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    endpoint = f"http://127.0.0.1:{options.port}"
+    # Validate using the actual Chuanmen configuration parser before publishing anything.
+    with tempfile.TemporaryDirectory(dir=profile.parent) as temp:
+        stage = Path(temp)
+        panes = stage / "panes.json"
+        panes.write_text(json.dumps({"targets": {options.target: target}}, indent=2) + "\n", encoding="utf-8")
+        panes.chmod(0o600)
+        check = subprocess.run([chuanmen, "targets"], env={**os.environ, "FEATHERFAN_PANES": str(panes)}, capture_output=True, timeout=30)
+        if check.returncode:
+            raise ValueError("invalid pane configuration; check the backend, alias, agent and exact pane/session IDs")
+        operator = {"FEATHERFAN_ZHANGLUO_URL": endpoint, "SUPERBOT_TOKEN": secrets.token_urlsafe(32)}
+        coordinator = {**operator, "FEATHERFAN_ORDER_TARGETS": options.target,
+                       "FEATHERFAN_PANES": profile / "panes.json", "SUPERBOT_STATE": profile / "state"}
+        write_env(stage / "operator.sh", operator, unset=("FEATHERFAN_BRIDGE_TOKEN",))
+        if shaohua:
+            bridge = {"FEATHERFAN_ZHANGLUO_TARGETS": options.target,
+                      "FEATHERFAN_BRIDGE_TOKEN": secrets.token_urlsafe(32)}
+            coordinator.update(bridge)
+            write_env(stage / "dots.sh", {**bridge, "FEATHERFAN_ZHANGLUO_URL": endpoint},
+                      unset=("SUPERBOT_TOKEN", "DOTS_BRIDGE_NO_AUTH", "FEATHERFAN_CHUANMEN_ACCESS",
+                             "FEATHERFAN_CHUANMEN_BIN", "DOTS_BRIDGE_OWNER_KEY", "DOTS_BRIDGE_API_KEY",
+                             "DOTS_BRIDGE_STORAGE_KEY"))
+            init = subprocess.run([shaohua, "--config", str(stage / "bridge.toml"), "init",
+                                   "--public-url", options.dots_origin, "--redirect-uri", options.dots_callback,
+                                   "--port", str(dots_port)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+            if init.returncode:
+                raise ValueError("could not initialize Shaohua; check the HTTPS origin and registration callback")
+        # Let the active release choose its own bundled executables and scope BAC to this state.
+        inherited = ("SUPERBOT_BOT_URL", "SUPERBOT_BOT_TOKEN", "SUPERBOT_QUOTA_FILE",
+                     "SUPERBOT_MODEL_FILE", "SUPERBOT_BAC_BIN", "SUPERBOT_CODEX_BIN",
+                     "FEATHERFAN_CHUANMEN_BIN", "BAC_STATE_DIR", "BAC_DATA_DIR", "BAC_CONFIG",
+                     "BAC_ISOLATED_SCOPE")
+        if not shaohua:
+            inherited += ("FEATHERFAN_BRIDGE_TOKEN", "FEATHERFAN_ZHANGLUO_TARGETS")
+        write_env(stage / "coordinator.sh", coordinator, unset=inherited)
+        # Publish a complete profile in one rename. An existing nonempty profile is preserved.
+        stage.rename(profile)
+    print(json.dumps({"profile": str(profile), "target": options.target,
+                      "coordinator": endpoint, "dots_configured": bool(shaohua)}, ensure_ascii=False))
+    return 0

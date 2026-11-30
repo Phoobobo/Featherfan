@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 0 ]; then
+  printf '%s\n' 'Usage: sh setup' >&2
+  exit 2
+fi
+
+checkout=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+if ! command -v python3 >/dev/null 2>&1; then
+  printf '%s\n' 'Featherfan setup requires Python 3.9 or later and Git.' >&2
+  exit 1
+fi
+exec python3 -B "$checkout/deploy/manage.py" install "$checkout"
