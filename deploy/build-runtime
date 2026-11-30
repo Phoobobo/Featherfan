@@ -1,0 +1,214 @@
+#!/bin/sh
+set -eu
+umask 077
+
+die() {
+    printf 'Featherfan runtime: %s\n' "$*" >&2
+    exit 1
+}
+
+no_symlink() {
+    [ ! -L "$1" ] || die "refusing a symbolic link at $1"
+}
+
+private_dir() {
+    no_symlink "$1"
+    mkdir -p "$1"
+}
+
+[ "$#" -eq 2 ] || die "usage: sh deploy/build-runtime ABS_RELEASE ABS_INSTALL_ROOT"
+case $1 in /*) ;; *) die "release path must be absolute" ;; esac
+case $2 in /*) ;; *) die "install root path must be absolute" ;; esac
+release=$(CDPATH= cd -P "$1" && pwd) || die "release directory does not exist"
+[ -x "$release/bin/featherfan" ] && [ -f "$release/modules/zhangluo/package-lock.json" ] ||
+    die "release is missing Featherfan sources"
+mkdir -p "$2"
+install_root=$(CDPATH= cd -P "$2" && pwd)
+runtime="$install_root/runtime"
+private_dir "$runtime"
+private_dir "$runtime/cache"
+private_dir "$runtime/python"
+for cache_name in uv python-downloads npm pip; do
+    private_dir "$runtime/cache/$cache_name"
+done
+no_symlink "$release/.venv"
+no_symlink "$release/modules/zhangluo/node_modules"
+no_symlink "$release/modules/zhangluo/dist"
+no_symlink "$release/run"
+scratch=$(mktemp -d "$runtime/.build.XXXXXXXX")
+launcher=
+cleanup() {
+    [ -z "$launcher" ] || rm -f "$launcher"
+    rm -rf "$scratch"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+# Package tools run without the invoking environment's package indexes,
+# credentials, Python/Node overrides, or package-manager settings.
+: >"$scratch/netrc"
+: >"$scratch/npm-user.conf"
+: >"$scratch/npm-global.conf"
+clean() {
+    env -i PATH="$PATH" XDG_CONFIG_HOME="$scratch/config" \
+        XDG_CACHE_HOME="$runtime/cache" XDG_DATA_HOME="$scratch/data" \
+        NETRC="$scratch/netrc" TMPDIR="$scratch" "$@"
+}
+
+bootstrap=$(command -v python3) || die "Python 3.9 or newer is required for setup"
+clean "$bootstrap" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
+    die "Python 3.9 or newer is required for setup"
+tool_file=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/runtime-tools
+# shellcheck source=runtime-tools
+. "$tool_file"
+
+smoke() {
+    env -i PATH=/usr/bin:/bin XDG_STATE_HOME="$scratch/state" \
+        XDG_CONFIG_HOME="$scratch/config" PYTHONDONTWRITEBYTECODE=1 "$@"
+}
+verify() {
+    smoke "$1" chuanmen help >/dev/null &&
+        smoke "$1" zhangluo --help >/dev/null &&
+        smoke "$1" shaohua --help >/dev/null
+}
+if [ -e "$release/run" ]; then
+    [ -f "$release/run" ] && [ -x "$release/run" ] ||
+        die "existing release launcher is not an executable file"
+    verify "$release/run" || die "existing release runtime failed its CLI checks"
+    exit 0
+fi
+
+find_python() {
+    for candidate in python3 python3.14 python3.13 python3.12 python3.11 python3.15; do
+        if python_bin=$(command -v "$candidate") &&
+            clean "$python_bin" -I -c '
+import os
+import ssl
+import sys
+
+if sys.version_info < (3, 11) or sys.version_info.releaselevel != "final":
+    raise SystemExit(1)
+print(os.path.abspath(sys.executable))
+' 2>/dev/null; then
+            return
+        fi
+    done
+    return 1
+}
+
+uv_run() {
+    clean env UV_PYTHON_INSTALL_DIR="$runtime/python" \
+        UV_PYTHON_CACHE_DIR="$runtime/cache/python-downloads" \
+        "$uv" --no-config --cache-dir "$runtime/cache/uv" "$@"
+}
+
+ensure_uv() {
+    if [ -z "$uv" ]; then
+        uv_asset="uv-$uv_platform"
+        uv_dir="uv-$uv_version-$uv_platform"
+        download_tool "$uv_dir" "https://github.com/astral-sh/uv/releases/download/$uv_version" "$uv_sha" "$uv_asset"
+        uv="$runtime/$uv_dir/uv"
+    fi
+    uv_run --version >/dev/null || die "could not run uv"
+}
+
+uv=$(command -v uv || :)
+if [ -n "$uv" ]; then
+    # Check for the commands needed by both the managed-Python and venv paths.
+    if ! clean "$uv" --no-config python install --help 2>/dev/null | grep -q -- '--no-bin' ||
+        ! clean "$uv" --no-config venv --help 2>/dev/null | grep -q -- '--allow-existing'; then
+        uv=
+    fi
+fi
+
+if ! python=$(find_python); then
+    ensure_uv
+    uv_run python install --no-bin 3.12
+    python=$(uv_run python find --managed-python --no-python-downloads 3.12)
+fi
+
+venv="$release/.venv"
+pip_run() {
+    clean env PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 \
+        "$venv/bin/python" -I -m pip "$@"
+}
+
+if [ -z "$uv" ] && ! clean "$python" -I -m venv "$venv"; then
+    # Some distributions package ensurepip separately from the interpreter.
+    ensure_uv
+fi
+if [ -n "$uv" ]; then
+    uv_run venv --allow-existing --no-python-downloads --python "$python" "$venv"
+    uv_run pip install --no-python-downloads --python "$venv/bin/python" \
+        --index-url https://pypi.org/simple "$release/modules/shaohua"
+    uv_run pip check --python "$venv/bin/python"
+else
+    pip_run install --no-input --index-url https://pypi.org/simple \
+        --cache-dir "$runtime/cache/pip" "$release/modules/shaohua"
+    pip_run check
+fi
+
+find_node() {
+    clean "$1" --no-warnings -p '
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 22 || major === 22 && minor < 13) process.exit(1);
+require("node:sqlite");
+process.execPath
+' 2>/dev/null
+}
+npm_run() {
+    clean env PATH="${node%/*}:$PATH" \
+        "$npm" --userconfig "$scratch/npm-user.conf" --globalconfig "$scratch/npm-global.conf" \
+        --cache "$runtime/cache/npm" --registry https://registry.npmjs.org \
+        --no-update-notifier "$@"
+}
+npm_compatible() {
+    version=$(npm_run --version 2>/dev/null) || return 1
+    case "$version" in 9.* | [1-9][0-9].* | [1-9][0-9][0-9].*) return 0 ;; esac
+    return 1
+}
+node_on_path=$(command -v node || :)
+node=
+npm=
+if [ -n "$node_on_path" ] && node=$(find_node "$node_on_path"); then
+    npm="${node%/*}/npm"
+    [ -x "$npm" ] || npm=$(command -v npm || :)
+fi
+if [ -z "$npm" ] || ! npm_compatible; then
+    node_asset="node-v$node_version-$node_platform"
+    download_tool "$node_asset" "https://nodejs.org/dist/v$node_version" "$node_sha" "$node_asset"
+    node=$(find_node "$runtime/$node_asset/bin/node") || die "could not run the private Node.js"
+    npm="${node%/*}/npm"
+    npm_compatible || die "could not run the private npm"
+fi
+(
+    cd "$release/modules/zhangluo"
+    npm_run ci --ignore-scripts --include=dev --no-audit --no-fund
+    npm_run run --ignore-scripts build
+)
+
+launcher=$(mktemp "$release/.run.XXXXXXXX")
+"$bootstrap" -I - "$launcher" "$release" "$node" <<'PY'
+import shlex
+import sys
+from pathlib import Path
+
+path, release, node = sys.argv[1:]
+Path(path).write_text(
+    "#!/bin/sh\nset -eu\n"
+    f"release={shlex.quote(release)}\n"
+    f"FEATHERFAN_NODE={shlex.quote(node)}\n"
+    '''FEATHERFAN_PYTHON="$release/.venv/bin/python"
+PATH="$release/.venv/bin:${FEATHERFAN_NODE%/*}:${PATH:-/usr/bin:/bin}"
+unset PYTHONHOME PYTHONPATH
+export PATH FEATHERFAN_PYTHON FEATHERFAN_NODE
+exec "$release/bin/featherfan" "$@"
+''',
+    encoding="utf-8",
+)
+PY
+chmod 700 "$launcher"
+verify "$launcher" || die "installed Chuanmen, Zhangluo, or Shaohua failed its CLI check"
+mv "$launcher" "$release/run"
+launcher=
+printf 'Featherfan runtime ready at %s\n' "$release/run"

@@ -1,0 +1,74 @@
+# Pinned bootstrap artifacts. Update the version, filenames and hashes together.
+# https://github.com/astral-sh/uv/releases/expanded_assets/0.13.10
+# https://nodejs.org/en/blog/release/v22.23.5/
+uv_version=0.13.10
+node_version=22.23.5
+
+case "$(uname -s):$(uname -m)" in
+    Darwin:arm64)
+        uv_platform=aarch64-apple-darwin
+        uv_sha=e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d
+        node_platform=darwin-arm64
+        node_sha=e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d
+        ;;
+    Darwin:x86_64)
+        uv_platform=x86_64-apple-darwin
+        uv_sha=153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4
+        node_platform=darwin-x64
+        node_sha=c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422
+        ;;
+    Linux:aarch64 | Linux:arm64)
+        uv_platform=aarch64-unknown-linux-gnu
+        uv_sha=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
+        node_platform=linux-arm64
+        node_sha=8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3
+        ;;
+    Linux:x86_64)
+        uv_platform=x86_64-unknown-linux-gnu
+        uv_sha=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+        node_platform=linux-x64
+        node_sha=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1
+        ;;
+    *) die "supported platforms are macOS and Linux on 64-bit ARM or x86" ;;
+esac
+
+require_download_platform() {
+    case "$node_platform" in
+        linux-*)
+            case "$(getconf GNU_LIBC_VERSION 2>/dev/null || :)" in
+                glibc\ *) ;;
+                *) die "automatic runtime downloads on Linux require glibc; provide compatible Python and Node.js/npm on PATH" ;;
+            esac
+            ;;
+    esac
+}
+
+download_tool() {
+    name=$1 url=$2 sha=$3 asset=$4
+    require_download_platform
+    no_symlink "$runtime/$name"
+    if [ -e "$runtime/$name" ]; then
+        [ -d "$runtime/$name" ] || die "expected a tool directory at $runtime/$name"
+        return
+    fi
+    printf 'Downloading %s\n' "$name" >&2
+    clean curl --disable --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 \
+        --output "$scratch/$asset.tar.gz" "$url/$asset.tar.gz" ||
+        die "could not download $name from its upstream release"
+    "$bootstrap" -I - "$scratch/$asset.tar.gz" "$sha" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+path, expected = sys.argv[1:]
+digest = hashlib.sha256()
+with Path(path).open("rb") as artifact:
+    for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
+        digest.update(chunk)
+if digest.hexdigest() != expected:
+    raise SystemExit("Featherfan runtime: upstream archive SHA-256 mismatch")
+PY
+    tar -xzf "$scratch/$asset.tar.gz" -C "$scratch"
+    mv "$scratch/$asset" "$runtime/$name"
+}

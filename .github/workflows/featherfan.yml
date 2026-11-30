@@ -24,3 +24,33 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Check all three modules and their integration
         run: sh ci/check.sh
+  install:
+    name: Install and configure on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Install the current commit into a private prefix
+        env:
+          FEATHERFAN_INSTALL_ROOT: ${{ runner.temp }}/featherfan-runtime
+          FEATHERFAN_AUTO_UPDATE: '0'
+        run: |
+          sh setup
+          ff="$FEATHERFAN_INSTALL_ROOT/bin/featherfan"
+          test "$("$ff" --version)" = "Featherfan $(git rev-parse HEAD)"
+          "$FEATHERFAN_INSTALL_ROOT/bin/chuanmen" help
+          "$ff" zhangluo --help
+          "$ff" shaohua --help
+          "$ff" configure --dir "$RUNNER_TEMP/order-profile" --backend hc --pane t0example --agent codex \
+            --dots-origin https://dot.example.org --dots-callback https://client.example.org/callback
+          FEATHERFAN_PANES="$RUNNER_TEMP/order-profile/panes.json" "$ff" chuanmen targets

@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+# Featherfan installation launcher v1.
+import os
+from pathlib import Path
+import sys
+
+try:
+    if sys.version_info < (3, 9):
+        raise ValueError("Python 3.9 or later is required")
+    entry = Path(__file__).resolve()
+    root = entry.parent.parent
+    release = (root / "current").resolve(strict=True)
+    if release.parent != root / "releases":
+        raise ValueError("current does not point to a managed release")
+    manager = release / "deploy" / "manage.py"
+    if not manager.is_file() or manager.resolve() != manager:
+        raise ValueError("the installed release has no version manager")
+    action = ["direct", str(root), "chuanmen"] if entry.name == "chuanmen" else ["dispatch", str(root)]
+    os.execv(sys.executable, [sys.executable, "-B", str(manager), *action, *sys.argv[1:]])
+except (OSError, ValueError) as error:
+    print(f"featherfan: {error}", file=sys.stderr)
+    raise SystemExit(1)

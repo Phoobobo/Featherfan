@@ -8,6 +8,24 @@
 | [张罗 Zhangluo](modules/zhangluo/) | 保存订单和讨论，按明确批准的方案派工，记录交接、收取结果 | Node.js、SQLite，执行窗格任务时调用串门 |
 | [捎话 Shaohua](modules/shaohua/) | Bot 与 ChatGPT Dots 双向传信，通过可选 MCP 工具调用串门和张罗 | Python、Dots Bridge 依赖，可选 Secure MCP Tunnel |
 
+## 在新机器上一键安装
+
+在装有 Git、Python 3.9+、curl 和 tar 的 macOS 或 Linux 上运行。安装三个模块并构建运行环境，无需 sudo。
+
+```sh
+src=$(mktemp -d) && git clone -q https://github.com/Phoobobo/Featherfan.git "$src" && sh "$src/setup"
+```
+
+默认入口是 `~/.local/share/featherfan-runtime/bin/featherfan`。新终端可用下面两行查看实际安装的源码提交，并打开配置帮助。
+
+```sh
+export PATH="$HOME/.local/share/featherfan-runtime/bin:$PATH"
+featherfan --version
+featherfan configure --help
+```
+
+每天首次调用 `featherfan` 时，后台检查官方 `trunk`，构建并验证新版本后切换入口。在你的终端运行 `featherfan update` 可立即同步更新。安装和更新只管理程序目录，窗格映射、工单和 OAuth 配置放在独立目录。新机器的宿主准备、指定窗格的一键配置、Dots 注册和真人验收见[交给 agent 安装](docs/agent-setup.md)和[GrokBot / Dots 测试卡](docs/manual-acceptance.md)。
+
 ## 先给一个窗格捎句话
 
 在你自己的 Herdr 或 Rex 会话中启动编码 agent，保存宿主返回的实际地址。在本机创建一个私有的 `panes.json`。下例的 ID 需替换为你授权的现有目标。

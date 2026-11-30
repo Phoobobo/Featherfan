@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -30,6 +31,17 @@ def parser():
     commands = app.add_subparsers(dest="action", required=True)
     for mod, detail in zip(MODULES, ("stateless pane communication", "local coordinator", "Dots bridge")):
         commands.add_parser(mod, help=detail, add_help=False)
+    configure = commands.add_parser("configure", help="prepare a private profile for one authorized pane")
+    configure.add_argument("--dir", type=Path, required=True, help="new private profile directory")
+    configure.add_argument("--target", default="ff-accept", help="local alias for this worker")
+    configure.add_argument("--backend", required=True, choices=("rex", "herdr", "hc"))
+    configure.add_argument("--pane", required=True, help="exact authorized worker pane/block ID")
+    configure.add_argument("--session", help="exact Rex session ID")
+    configure.add_argument("--agent", required=True, help="agent running in the target pane")
+    configure.add_argument("--port", default=47231, type=int, help="Zhangluo loopback port")
+    configure.add_argument("--dots-port", type=int, help="Shaohua loopback port (default 8765)")
+    configure.add_argument("--dots-origin", help="dedicated public HTTPS origin for OAuth")
+    configure.add_argument("--dots-callback", help="exact HTTPS callback from the Dot registration")
     for action, detail in ACTIONS.items():
         cmd = commands.add_parser(action, help=detail, description=detail)
         if action == "order":
@@ -108,7 +120,13 @@ def main(argv=None):
                 raise ValueError("install the optional " + args[0] + " module first")
             os.execv(exe, [exe, *args[1:]])
         options = parser().parse_args(args)
+        if options.action == "configure":
+            from .profile import create_profile
+            return create_profile(options, module_program)
         return request(options.action, options)
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"ok": False, "error": "a profile configuration step timed out"}), file=sys.stderr)
+        return 1
     except (OSError, ValueError, http.client.HTTPException) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

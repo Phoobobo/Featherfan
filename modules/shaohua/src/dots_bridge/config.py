@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import secrets
 import tomllib
 from pathlib import Path
@@ -7,6 +8,39 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def oauth_url(value: str, *, allow_query: bool = False):
+    parsed = urlsplit(value)
+    local_http = parsed.scheme == "http" and parsed.hostname in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    )
+    if (
+        not parsed.hostname
+        or (parsed.scheme != "https" and not local_http)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or (parsed.query and not allow_query)
+        or any(character.isspace() for character in value)
+    ):
+        raise ValueError("URLs must use HTTPS (HTTP is allowed only on loopback)")
+    # Validate malformed ports at configuration time, before rendering CSP.
+    _ = parsed.port
+    return parsed
+
+
+def callback_origin(redirect_uri: str) -> str:
+    redirect = oauth_url(redirect_uri, allow_query=True)
+    host = redirect.hostname.encode("idna").decode("ascii")  # type: ignore[union-attr]
+    if not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
+        raise ValueError("redirect_uri must have a concrete callback hostname")
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{redirect.port}" if redirect.port is not None else ""
+    return f"{redirect.scheme}://{host}{port}"
 
 
 class Settings(BaseModel):
@@ -53,6 +87,8 @@ class Settings(BaseModel):
     @field_validator("redirect_uri", mode="before")
     @classmethod
     def empty_redirect(cls, value):
+        if isinstance(value, str) and value:
+            callback_origin(value)
         return value or None
 
     @field_validator("storage_key")
@@ -88,17 +124,21 @@ class Settings(BaseModel):
         return settings
 
 
-def write_config(path: str | Path, public_base_url: str) -> Path:
+def write_config(
+    path: str | Path, public_base_url: str, redirect_uri: str | None = None, port: int = 8765
+) -> Path:
     """Create a new config with independent keys, refusing to overwrite any file."""
     path = Path(path).expanduser().resolve()
     settings = Settings(
         public_base_url=public_base_url,
+        redirect_uri=redirect_uri,
+        port=port,
         owner_key=secrets.token_urlsafe(32),
         api_key=secrets.token_urlsafe(32),
         storage_key=Fernet.generate_key().decode(),
     )
     values = settings.model_dump(mode="json")
-    values["redirect_uri"] = ""
+    values["redirect_uri"] = settings.redirect_uri or ""
     content = (
         "# Keep this file private. Restart the server after changing settings.\n"
         "# Set redirect_uri to the exact callback shown by your plugin registration.\n\n"
