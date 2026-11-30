@@ -43,6 +43,8 @@ ff="$prefix/bin/featherfan"
 
 ## 构建与复验
 
+另见[已完成的本机隔离验收记录](portable-macos-evidence.md)。
+
 构建机需要 macOS arm64、Git、uv（CI 固定为 0.11.3）和拉取公开依赖的网络。构建用指定提交的 `git archive`、当前已提交的打包代码、锁定并校验的 Python wheels、npm lockfile 和校验过的官方 Node 包。安装和升级不需要这些构建工具。更新 Python 锁时用该平台、同一 uv 和 CPython 版本，从 `modules/shaohua/pyproject.toml` 运行 `uv pip compile --extra chat --python-version 3.12.13 --only-binary :all: --generate-hashes --no-annotate --no-header`。
 
 ```sh
