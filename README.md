@@ -10,7 +10,7 @@
 
 ## 在新机器上一键安装
 
-在装有 Git、Python 3.9+、curl 和 tar 的 macOS 或 Linux 上运行。安装三个模块并构建运行环境，无需 sudo。
+以下命令安装默认分支。在功能 PR 中试用时，请使用[安装指引里的固定提交命令](docs/agent-setup.md#安装三个模块)。在装有 Git、Python 3.9+、curl 和 tar 的 macOS 或 Linux 上运行。安装三个模块并构建运行环境，无需 sudo。
 
 ```sh
 src=$(mktemp -d) && git clone -q https://github.com/Phoobobo/Featherfan.git "$src" && sh "$src/setup"

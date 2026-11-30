@@ -42,6 +42,7 @@ def plain_directory(path, *, parents=False):
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise InstallError(f"expected a directory at {path}")
     path.mkdir(mode=0o700, parents=parents, exist_ok=True)
+    require_owned_directory(path)
 
 
 def plain_file(path):
@@ -154,7 +155,7 @@ def prepare_repository(root, commit):
 
 
 def fetch(root, source, refspec):
-    repo_git(root, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", source, refspec)
+    repo_git(root, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--update-shallow", "--", source, refspec)
 
 
 def update_source():
@@ -292,7 +293,6 @@ def install(checkout):
     root = install_root()
     commit = oid(git("-C", checkout, "rev-parse", "--verify", "HEAD^{commit}"))
     plain_directory(root, parents=True)
-    require_owned_directory(root)
     plain_directory(root / ".installer")
     with update_lock(root) as descriptor:
         plain_directory(root / "bin")

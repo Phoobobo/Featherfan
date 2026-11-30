@@ -6,13 +6,21 @@
 
 ## 安装三个模块
 
-在目标机器的普通用户账户执行。支持 macOS 与 Linux 的 x86-64、ARM64。运行引导程序需要 POSIX shell、Git、Python 3.9+、curl、tar、系统 CA 证书，以及访问 GitHub、PyPI 和 npm 的网络。在没有基础工具的 Ubuntu/Debian 上，可用系统包管理器安装 `git python3 curl tar ca-certificates`。macOS 若缺 Git，先安装 Apple Command Line Tools；若已有 Homebrew，可用 `brew install git python@3.12` 并将 `$(brew --prefix python@3.12)/libexec/bin` 加入这次安装的 PATH。
+在目标机器的普通用户账户执行。若你从尚未合入的功能 PR 打开本页，请把 PR 当前的完整 head SHA 交给安装 agent。初次 clone 后、运行 setup 前切到该提交；下方的固定版本命令适用于这种情况。
+
+支持 macOS 与 Linux 的 x86-64、ARM64。运行引导程序需要 POSIX shell、Git、Python 3.9+、curl、tar、系统 CA 证书，以及访问 GitHub、PyPI 和 npm 的网络。在没有基础工具的 Ubuntu/Debian 上，可用系统包管理器安装 `git python3 curl tar ca-certificates`。macOS 若缺 Git，先安装 Apple Command Line Tools；若已有 Homebrew，可用 `brew install git python@3.12` 并将 `$(brew --prefix python@3.12)/libexec/bin` 加入这次安装的 PATH。
 
 ```sh
 src=$(mktemp -d) && git clone -q https://github.com/Phoobobo/Featherfan.git "$src" && sh "$src/setup"
 ```
 
-`setup` 使用该 checkout 的已提交 HEAD。安装指定版本时，在运行 `sh "$src/setup"` 前执行 `git -C "$src" checkout --detach <完整提交 SHA>`。可在运行前设置绝对路径 `FEATHERFAN_INSTALL_ROOT` 指定私有安装目录。无需保留初次 clone。正常安装会检查三模块的入口，复用可用运行时，或在安装前缀内准备 Python 和 Node。Linux 自动下载工具链要求 glibc。程序存放在独立版本目录，保留历史版本。每次源码更新会重新解析 Shaohua 声明范围内的 Python 依赖，Node 使用仓库的 npm lockfile。
+`setup` 使用该 checkout 的已提交 HEAD。安装指定版本时，用下面一条命令，`FF_COMMIT` 由机主提供。
+
+```sh
+src=$(mktemp -d) && git clone -q https://github.com/Phoobobo/Featherfan.git "$src" && git -C "$src" checkout -q --detach "${FF_COMMIT:?set FF_COMMIT to the reviewed full Git SHA}" && sh "$src/setup"
+```
+
+可在运行前设置绝对路径 `FEATHERFAN_INSTALL_ROOT` 指定私有安装目录。无需保留初次 clone。正常安装会检查三模块的入口，复用可用运行时，或在安装前缀内准备 Python 和 Node。Linux 自动下载工具链要求 glibc。程序存放在独立版本目录，保留历史版本。每次源码更新会重新解析 Shaohua 声明范围内的 Python 依赖，Node 使用仓库的 npm lockfile。
 
 ```sh
 export PATH="${FEATHERFAN_INSTALL_ROOT:-$HOME/.local/share/featherfan-runtime}/bin:$PATH"
