@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+fail() { printf 'featherfan: %s\n' "$*" >&2; exit 1; }
+[ "$(/usr/bin/uname -s):$(/usr/bin/uname -m)" = Darwin:arm64 ] || fail 'this bundle requires native macOS arm64'
+entry=${0##*/}
+here=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd -P)
+prefix=
+if [ -f "$here/release.json" ]; then
+    bundle=$here
+elif [ -f "$here/../release.json" ]; then
+    bundle=$(CDPATH= cd -P -- "$here/.." && pwd -P)
+else
+    prefix=$(CDPATH= cd -P -- "$here/.." && pwd -P)
+    bundle=$(CDPATH= cd -P -- "$prefix/current" && pwd -P) || fail 'no active release'
+    [ "${bundle%/*}" = "$prefix/releases" ] || fail 'invalid active release path'
+fi
+exec "$bundle/runtime/python/bin/python3.12" -I -S -B "$bundle/launch.py" "$prefix" "$entry" "$@"

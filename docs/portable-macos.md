@@ -1,0 +1,57 @@
+# macOS arm64 预构建包（首条发行路径）
+
+此路径只面向 **原生 Apple Silicon**，不承诺 Intel macOS、Rosetta 或 Linux。以该资产随附的 `acceptance.txt` 中实际运行的 macOS 版本为准；没有声明最低 macOS 版本。本文不改变[旧源码安装](agent-setup.md)或各模块的独立安装方式。
+
+## 发行物、来源和校验
+
+从官方 `Phoobobo/Featherfan` 仓库的 [GitHub Actions](https://github.com/Phoobobo/Featherfan/actions/workflows/portable-macos.yml) 对应提交的成功运行取得 `featherfan-darwin-arm64` artifact；这是预发布 CI 资产，不是已发布的 GitHub Release。解开 GitHub 的外层 ZIP 后，包含 `featherfan-<完整源码提交>-darwin-arm64.tar.gz`、同名 `.sha256`、`release.json` 和验收日志。正式发布时，在官方 GitHub Release 附相同的 archive 和校验文件；不要混用第三方镜像给出的 archive 和校验值。SHA-256 检查完整性，发布来源的可信性依赖官方 GitHub 记录；此版没有独立签名或 macOS notarization 保证。
+
+archive 自带串门、张罗、捎话和统一入口，含 CPython 3.12.13、捎话及可选 chat 所需的预构建 Python wheels、Node.js 22.23.5 和该 Node 自带的 SQLite。没有运行时 npm 依赖。不需要用户安装 Python、Node、npm、Git、Homebrew 或编译器，也不下载任何依赖；Rex、Herdr 或 Herdr Core 等宿主仍由用户另行准备。运行 `featherfan --release-info` 可核对源码提交、打包提交、平台和运行时版本。
+
+## 安装与更新
+
+在下载目录，把 `archive` 设为实际的 `.tar.gz` 文件名。先在官方记录核对提交和对应的 `.sha256` 文件，再运行：
+
+```sh
+archive=featherfan-REPLACE_WITH_FULL_COMMIT-darwin-arm64.tar.gz
+prefix="$HOME/.local/share/featherfan-portable"
+( set -eu
+  /usr/bin/shasum -a 256 -c "$archive.sha256"
+  work=$(mktemp -d)
+  /usr/bin/tar -xzf "$archive" -C "$work"
+  "$work/featherfan-darwin-arm64/featherfan" install "$prefix"
+)
+ff="$prefix/bin/featherfan"
+"$ff" --version
+"$ff" chuanmen help
+"$ff" zhangluo --help
+"$ff" shaohua --help
+```
+
+首次安装用新建或空的 `0700` 私有目录。可以固定使用绝对入口；安装不编辑 shell 配置、不改默认 CLI，也不启动服务。用同目录的 `chuanmen`、`zhangluo` 和 `shaohua` 可直接调用模块。核对完可移除刚才解开的临时副本。
+
+升级时从同一官方来源取得新 archive 和该资产公布的 SHA-256，把路径和 64 位十六进制摘要传给已安装的入口：
+
+```sh
+"$ff" update "$downloaded_archive" "$published_sha256"
+"$ff" --release-info
+```
+
+升级先核对 archive 摘要，解包并运行三个模块的入口自检，再原子切换 `current`；入口路径不变，旧版程序目录保留。此版升级显式、离线，不自动检查 trunk；按顺序运行安装或更新命令，不并行操作同一前缀。长驻服务在正常重启后才用新版。请预留解包、暂存及保留旧版所需磁盘空间。
+
+**复用 profile 和工单：** 程序前缀与私有配置及状态分开。继续加载原 profile，不要重新 `configure`；保留同一个 `SUPERBOT_STATE`、串门配置和捎话配置/数据库路径。若未使用 profile，保留既有绝对配置、状态路径（以及原工作目录对相对路径的含义）。从旧 `setup` 切换是并行安装到新前缀，再改用该绝对入口，不是对旧前缀执行包更新。在正常停服与备份后重启并核对原工单，避免两个服务同时打开同一份状态。
+
+## 构建与复验
+
+另见[已完成的本机隔离验收记录](portable-macos-evidence.md)。
+
+构建机需要 macOS arm64、Git、uv（CI 固定为 0.11.3）和拉取公开依赖的网络。构建用指定提交的 `git archive`、当前已提交的打包代码、锁定并校验的 Python wheels、npm lockfile 和校验过的官方 Node 包。安装和升级不需要这些构建工具。更新 Python 锁时用该平台、同一 uv 和 CPython 版本，从 `modules/shaohua/pyproject.toml` 运行 `uv pip compile --extra chat --python-version 3.12.13 --only-binary :all: --generate-hashes --no-annotate --no-header`。
+
+```sh
+out=$(mktemp -d)
+sh deploy/portable/build.sh a83cc761c0c210a2eb0cafabbc0cbb5184f86d17 "$out/a"
+sh deploy/portable/build.sh HEAD "$out/b"
+sh ci/check.sh portable "$out"/a/*.tar.gz "$out"/b/*.tar.gz
+```
+
+复验用全新的 HOME、临时目录及空 PATH，从 A 的 archive 安装，核对 manifest 和模块入口，生成独立串门配置。用已安装的入口和打包的张罗 HTTP/SQLite 代码开单、保存计划，升级到 B 后读取同一订单的 ID、revision、状态和计划，核对串门配置未变。只调用本次 loopback 测试服务；串门只解析配置，不访问宿主窗格，不做真实派工。这是隔离环境证据，不等于裸机或新 VM 的独立验收，也不等于[云端 GrokBot/Dots 真人验收](manual-acceptance.md)。
