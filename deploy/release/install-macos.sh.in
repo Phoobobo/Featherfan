@@ -1,0 +1,70 @@
+# This body is appended after the pinned release URL, filename, commit and SHA-256.
+# Keep top-level work inside main: a truncated curl | sh must not start installation.
+die() { printf 'featherfan installer: %s\n' "$*" >&2; exit 1; }
+
+main() {
+    set -eu
+    umask 077
+    prefix=${HOME:?set HOME}/.local/share/featherfan-portable
+    local_archive=
+    update=no
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --prefix) [ "$#" -ge 2 ] || die '--prefix requires a directory'; prefix=$2; shift 2 ;;
+            --archive) [ "$#" -ge 2 ] || die '--archive requires a file'; local_archive=$2; shift 2 ;;
+            --update) update=yes; shift ;;
+            --help)
+                printf '%s\n' 'Usage: sh install-macos.sh [--prefix ABS_DIR] [--update] [--archive FILE]'
+                return
+                ;;
+            *) die "unknown argument: $1" ;;
+        esac
+    done
+    [ "$(/usr/bin/uname -s):$(/usr/bin/uname -m)" = Darwin:arm64 ] || die 'this release requires native macOS arm64'
+    case $prefix in /*) ;; *) die '--prefix must be an absolute path' ;; esac
+    while [ "${prefix%/}" != "$prefix" ]; do prefix=${prefix%/}; done
+    [ -n "$prefix" ] && [ ! -L "$prefix" ] || die 'use a private program directory, not / or a symlink'
+    ff=$prefix/bin/featherfan
+    if [ -e "$prefix/current" ] || [ -L "$prefix/current" ]; then
+        [ "$(/usr/bin/stat -f '%u:%Lp' "$prefix")" = "$(/usr/bin/id -u):700" ] &&
+            [ -L "$prefix/current" ] && [ -f "$prefix/current/launch.py" ] &&
+            [ -f "$prefix/current/release.json" ] && [ ! -L "$ff" ] && [ -x "$ff" ] ||
+            die 'existing prefix is not a portable installation; choose a different --prefix'
+        version=$("$ff" --version)
+        if [ "$version" = "Featherfan $release_commit" ]; then
+            printf 'Already installed: %s\n' "$ff"
+            return
+        fi
+        [ "$update" = yes ] || die 'portable installation already exists; pass --update to update it'
+    elif [ "$update" = yes ]; then
+        die 'no portable installation to update at the selected prefix'
+    fi
+
+    temp=${TMPDIR:-/tmp}
+    work=$(/usr/bin/mktemp -d "${temp%/}/featherfan-download.XXXXXXXX")
+    trap '/bin/rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    archive=$work/$asset_name
+    if [ -n "$local_archive" ]; then
+        /bin/cp -- "$local_archive" "$archive"
+    else
+        /usr/bin/curl --disable --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 \
+            --output "$archive" "$asset_url"
+    fi
+    actual=$(/usr/bin/shasum -a 256 < "$archive")
+    [ "${actual%% *}" = "$asset_sha256" ] || die 'release archive SHA-256 mismatch'
+
+    if [ "$update" = yes ]; then
+        "$ff" update "$archive" "$asset_sha256"
+    else
+        /usr/bin/tar -xzf "$archive" -C "$work"
+        "$work/featherfan-darwin-arm64/featherfan" install "$prefix"
+    fi
+    [ "$("$ff" --version)" = "Featherfan $release_commit" ] || die 'installed source commit does not match the release'
+    printf 'Featherfan entry: %s\n' "$ff"
+}
+
+{
+    main "$@"
+}

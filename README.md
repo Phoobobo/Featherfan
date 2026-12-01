@@ -10,6 +10,17 @@
 
 ## 在新机器上一键安装
 
+**Apple Silicon macOS**：从官方 [GitHub Releases](https://github.com/Phoobobo/Featherfan/releases) 安装预构建包。不用 clone，不用安装 Python、Node、npm 或编译器。
+
+```sh
+curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh
+"$HOME/.local/share/featherfan-portable/bin/featherfan" --version
+```
+
+安装不会改动已有 CLI 或私有状态。升级时在同一命令末尾将 `sh` 换成 `sh -s -- --update`。[固定版本、手动校验和离线安装](docs/portable-macos.md)。
+
+### 源码安装（其他平台或指定开发提交）
+
 以下命令安装默认分支。在功能 PR 中试用时，请使用[安装指引里的固定提交命令](docs/agent-setup.md#安装三个模块)。在装有 Git、Python 3.9+、curl 和 tar 的 macOS 或 Linux 上运行。安装三个模块并构建运行环境，无需 sudo。
 
 ```sh
