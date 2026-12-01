@@ -1,6 +1,6 @@
 # 把一台新机器交给 Featherfan
 
-Apple Silicon macOS 可以先看[预构建包路径](portable-macos.md)：不用装 Python、Node 或编译器，可并行安装和显式升级。以下 `sh setup` 仍是旧源码安装路径；两种路径都不替代最后的真实 GrokBot/Dots 验收。
+Apple Silicon macOS 优先用 [GitHub Release 一行安装](portable-macos.md#一行安装不需要-clone)：无需 clone，不用装 Python、Node 或编译器。以下 `sh setup` 仍是旧源码安装路径；两种路径都不替代最后的真实 GrokBot/Dots 验收。
 
 ## 直接交给安装 agent
 

@@ -4,11 +4,26 @@
 
 ## 发行物、来源和校验
 
-从官方 `Phoobobo/Featherfan` 仓库的 [GitHub Actions](https://github.com/Phoobobo/Featherfan/actions/workflows/portable-macos.yml) 对应提交的成功运行取得 `featherfan-darwin-arm64` artifact；这是预发布 CI 资产，不是已发布的 GitHub Release。解开 GitHub 的外层 ZIP 后，包含 `featherfan-<完整源码提交>-darwin-arm64.tar.gz`、同名 `.sha256`、`release.json` 和验收日志。正式发布时，在官方 GitHub Release 附相同的 archive 和校验文件；不要混用第三方镜像给出的 archive 和校验值。SHA-256 检查完整性，发布来源的可信性依赖官方 GitHub 记录；此版没有独立签名或 macOS notarization 保证。
+安装用户从官方 [GitHub Releases](https://github.com/Phoobobo/Featherfan/releases) 获取 `install-macos.sh`，或直接下载 `featherfan-<完整源码提交>-darwin-arm64.tar.gz` 和同名 `.sha256`。每份安装脚本包含同一 Release 上固定的归档 URL、源码提交和 SHA-256；它先校验归档，再运行其中的安装器。`latest` 只决定下载哪份脚本，不参与后续归档选版。不要混用第三方镜像给出的脚本、归档和校验值。SHA-256 检查归档完整性，脚本本身的来源信任依赖官方 GitHub；此版没有独立签名或 macOS notarization 保证。
 
 archive 自带串门、张罗、捎话和统一入口，含 CPython 3.12.13、捎话及可选 chat 所需的预构建 Python wheels、Node.js 22.23.5 和该 Node 自带的 SQLite。没有运行时 npm 依赖。不需要用户安装 Python、Node、npm、Git、Homebrew 或编译器，也不下载任何依赖；Rex、Herdr 或 Herdr Core 等宿主仍由用户另行准备。运行 `featherfan --release-info` 可核对源码提交、打包提交、平台和运行时版本。
 
-## 安装与更新
+## 一行安装（不需要 clone）
+
+```sh
+curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh
+"$HOME/.local/share/featherfan-portable/bin/featherfan" --version
+```
+
+固定版本时，用 Release 页列出的 `releases/download/<tag>/install-macos.sh` 地址。想先审阅脚本，可以下载后再 `sh ./install-macos.sh`；自定义目录用 `sh -s -- --prefix /absolute/private/path`。首次安装用新的或空的 `0700` 私有目录；脚本不会改 PATH、覆盖旧安装、自动更新或启动服务。
+
+显式升级时使用同一个官方入口，追加 `--update`（自定义前缀时同时带上原 `--prefix`）：
+
+```sh
+curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh -s -- --update
+```
+
+## 手动离线安装与更新
 
 在下载目录，把 `archive` 设为实际的 `.tar.gz` 文件名。先在官方记录核对提交和对应的 `.sha256` 文件，再运行：
 
@@ -54,4 +69,4 @@ sh deploy/portable/build.sh HEAD "$out/b"
 sh ci/check.sh portable "$out"/a/*.tar.gz "$out"/b/*.tar.gz
 ```
 
-复验用全新的 HOME、临时目录及空 PATH，从 A 的 archive 安装，核对 manifest 和模块入口，生成独立串门配置。用已安装的入口和打包的张罗 HTTP/SQLite 代码开单、保存计划，升级到 B 后读取同一订单的 ID、revision、状态和计划，核对串门配置未变。只调用本次 loopback 测试服务；串门只解析配置，不访问宿主窗格，不做真实派工。这是隔离环境证据，不等于裸机或新 VM 的独立验收，也不等于[云端 GrokBot/Dots 真人验收](manual-acceptance.md)。
+复验用全新的 HOME、临时目录及空 PATH。把生成的 Release 脚本送进 `sh -s`，用 `--archive` 提供 A/B 两个本地归档，验证首次安装、显式升级和同版本重复安装，并核对 manifest 和模块入口、生成独立串门配置。这个离线检查不验证 GitHub 下载 URL；正式发布后应另从官方 URL 复验。用已安装的入口和打包的张罗 HTTP/SQLite 代码开单、保存计划，升级到 B 后读取同一订单的 ID、revision、状态和计划，核对串门配置未变。只调用本次 loopback 测试服务；串门只解析配置，不访问宿主窗格，不做真实派工。这是隔离环境证据，不等于裸机或新 VM 的独立验收，也不等于[云端 GrokBot/Dots 真人验收](manual-acceptance.md)。

@@ -6,32 +6,24 @@ root=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/featherfan-verify.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$work/home" "$work/no-tools" "$work/tmp" "$work/extracted"
+mkdir "$work/home" "$work/no-tools" "$work/tmp"
 
 clean() {
     /usr/bin/env -i HOME="$work/home" PATH="$work/no-tools" TMPDIR="$work/tmp" "$@"
 }
-check_digest() {
-    /usr/bin/shasum -a 256 < "$1" | /usr/bin/awk '{print $1}'
-}
-verify_digest() {
-    expected=$(/usr/bin/awk 'NR == 1 {print $1}' "$1.sha256")
-    [ "$(check_digest "$1")" = "$expected" ] || { echo "SHA-256 mismatch: $1" >&2; exit 1; }
-    printf '%s\n' "$expected"
-}
-first=$(verify_digest "$1")
-next=$(verify_digest "$2")
+sh "$root/deploy/release/prepare-macos.sh" v0.0.1 "$1" "$work/a"
+sh "$root/deploy/release/prepare-macos.sh" v0.0.2 "$2" "$work/b"
+first=$(/usr/bin/awk 'NR == 1 {print $1}' "$work"/a/*.sha256)
+next=$(/usr/bin/awk 'NR == 1 {print $1}' "$work"/b/*.sha256)
 [ "$first" != "$next" ]
 /usr/bin/sw_vers
 /usr/bin/uname -m
 printf 'Archive A SHA-256: %s\nArchive B SHA-256: %s\n' "$first" "$next"
-/usr/bin/tar -xzf "$1" -C "$work/extracted"
-unpacked=$work/extracted/featherfan-darwin-arm64/featherfan
 prefix="$work/installed with spaces"
 ff=$prefix/bin/featherfan
 profile=$work/profile
 
-clean "$unpacked" install "$prefix"
+clean /bin/sh -s -- --prefix "$prefix" --archive "$work/a/${1##*/}" < "$work/a/install-macos.sh"
 version_a=$(clean "$ff" --version)
 clean "$ff" --release-info
 clean "$ff" configure --dir "$profile" --backend hc --pane t0portable --agent codex --target ff-portable
@@ -43,7 +35,8 @@ run_order() {
     clean "$current/runtime/node/bin/node" "$root/ci/check-portable-order.mjs" "$current" "$ff" "$profile/state" "$1"
 }
 run_order create
-clean "$ff" update "$2" "$next"
+clean /bin/sh -s -- --update --prefix "$prefix" --archive "$work/b/${2##*/}" < "$work/b/install-macos.sh"
+clean /bin/sh -s -- --prefix "$prefix" --archive "$work/b/${2##*/}" < "$work/b/install-macos.sh"
 version_b=$(clean "$ff" --version)
 [ "$version_a" != "$version_b" ]
 clean "$ff" --release-info
