@@ -1,20 +1,69 @@
 # This body is appended after the pinned release URL, filename, commit and SHA-256.
 # Keep top-level work inside main: a truncated curl | sh must not start installation.
 die() { printf 'featherfan installer: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'featherfan installer: %s\n' "$*" >&2; }
+
+zsh_path() {
+    rc=${ZDOTDIR:-$HOME}/.zshrc
+    if [ -L "$rc" ] || { [ -e "$rc" ] && [ ! -f "$rc" ]; }; then
+        warn "not editing $rc; add $prefix/bin to PATH manually"
+        return
+    fi
+    mark='# >>> Featherfan portable PATH >>>'
+    if [ -f "$rc" ] && /usr/bin/grep -Fqx -- "$mark" "$rc"; then
+        return
+    fi
+    if /bin/cat >> "$rc" <<'ZSH'
+
+# >>> Featherfan portable PATH >>>
+if [ -d "$HOME/.local/share/featherfan-portable/bin" ]; then
+    case ":${PATH:-}:" in
+        *":$HOME/.local/share/featherfan-portable/bin:"*) ;;
+        *) export PATH="${PATH:+$PATH:}$HOME/.local/share/featherfan-portable/bin" ;;
+    esac
+fi
+# <<< Featherfan portable PATH <<<
+ZSH
+    then
+        printf 'Added Featherfan to %s; open a new zsh to use ff or featherfan.\n' "$rc"
+    else
+        warn "could not edit $rc; add $prefix/bin to PATH manually"
+    fi
+}
+
+finish() {
+    # A v0.1.0 manager can switch releases but doesn't know about this new command.
+    short=$prefix/bin/ff
+    if [ ! -e "$short" ] && [ ! -L "$short" ]; then
+        [ -x "$prefix/current/bin/ff" ] && /bin/ln -s ../current/featherfan "$short" ||
+            warn "could not create the ff entry at $short"
+    fi
+    if [ "$shell_setup" = yes ] && [ "$prefix" = "$default_prefix" ]; then
+        case ${SHELL:-} in */zsh|zsh) zsh_path ;; esac
+    fi
+    printf 'Featherfan entry: %s\n' "$ff"
+    case ":${PATH:-}:" in
+        *":$prefix/bin:"*) ;;
+        *) printf 'For this shell, append this directory to PATH: %s/bin\n' "$prefix" ;;
+    esac
+}
 
 main() {
     set -eu
     umask 077
-    prefix=${HOME:?set HOME}/.local/share/featherfan-portable
+    default_prefix=${HOME:?set HOME}/.local/share/featherfan-portable
+    prefix=$default_prefix
     local_archive=
     update=no
+    shell_setup=yes
     while [ "$#" -gt 0 ]; do
         case $1 in
             --prefix) [ "$#" -ge 2 ] || die '--prefix requires a directory'; prefix=$2; shift 2 ;;
             --archive) [ "$#" -ge 2 ] || die '--archive requires a file'; local_archive=$2; shift 2 ;;
             --update) update=yes; shift ;;
+            --no-shell-setup) shell_setup=no; shift ;;
             --help)
-                printf '%s\n' 'Usage: sh install-macos.sh [--prefix ABS_DIR] [--update] [--archive FILE]'
+                printf '%s\n' 'Usage: sh install-macos.sh [--prefix ABS_DIR] [--update] [--no-shell-setup] [--archive FILE]'
                 return
                 ;;
             *) die "unknown argument: $1" ;;
@@ -33,6 +82,7 @@ main() {
         version=$("$ff" --version)
         if [ "$version" = "Featherfan $release_commit" ]; then
             printf 'Already installed: %s\n' "$ff"
+            finish
             return
         fi
         [ "$update" = yes ] || die 'portable installation already exists; pass --update to update it'
@@ -62,7 +112,7 @@ main() {
         "$work/featherfan-darwin-arm64/featherfan" install "$prefix"
     fi
     [ "$("$ff" --version)" = "Featherfan $release_commit" ] || die 'installed source commit does not match the release'
-    printf 'Featherfan entry: %s\n' "$ff"
+    finish
 }
 
 {
