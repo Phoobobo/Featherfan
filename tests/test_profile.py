@@ -35,8 +35,7 @@ class Profile(unittest.TestCase):
                 target,
                 "--backend",
                 backend,
-                "--pane",
-                pane,
+                *(["--pane", pane] if pane is not None else []),
                 "--agent",
                 "codex",
                 "--port",
@@ -281,6 +280,66 @@ class Profile(unittest.TestCase):
                 self.assertEqual(probe.returncode, 0)
                 self.assertEqual(probe.stdout, "")
                 self.assertFalse(probe.stderr)
+
+    def test_lists_authorized_rex_window_and_associates_a_new_worker(self):
+        session = "session:11111111-1111-1111-1111-111111111111"
+        window = "window:22222222-2222-2222-2222-222222222222"
+        anchor = "block:33333333-3333-3333-3333-333333333333"
+        created = "block:44444444-4444-4444-4444-444444444444"
+        fake_rex = self.root / "rex"
+        fake_agent = self.root / "codex"
+        fake_agent.touch(mode=0o700)
+        marker = self.root / "created"
+        fake_rex.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+marker = Path({str(marker)!r})
+scope = ['--session', {session!r}, '--window', {window!r}]
+assert args.pop(0) == '--autostart=false'
+if args == ['block', 'ls', *scope, '--quiet', '--short=false']:
+    print({anchor!r})
+    if marker.exists():
+        print({created!r})
+elif args == ['split', *scope, '--block', {anchor!r}, '--cwd', {str(self.root)!r},
+              '--focus=false', '--shell=none', '--json', '--', {str(fake_agent)!r}]:
+    marker.touch()
+    print(json.dumps({{'block_ids': [{created!r}]}}))
+else:
+    raise AssertionError(args)
+""")
+        fake_rex.chmod(0o700)
+        self.environment["REX_BIN_PATH"] = str(fake_rex)
+        self.environment["PATH"] = str(self.root) + os.pathsep + self.environment["PATH"]
+        listed = subprocess.run(
+            [str(CHECKOUT / "bin/featherfan"), "panes", "--session", session, "--window", window],
+            env=self.environment, capture_output=True, check=True, text=True, timeout=10,
+        )
+        self.assertEqual(json.loads(listed.stdout), {
+            "backend": "rex", "session": session, "window": window, "panes": [anchor],
+        })
+        self.assertFalse(marker.exists())
+        result = self.configure(backend="rex", pane=None, extra=(
+            "--create-pane", "--session", session, "--window", window, "--anchor", anchor,
+            "--cwd", str(self.root),
+        ))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(json.loads(result.stdout)["pane_id"], created)
+        self.assertEqual(json.loads((self.profile / "panes.json").read_text()), {
+            "targets": {"ff-check": {"backend": "rex", "session": session, "pane": created, "agent": "codex"}},
+        })
+
+    def test_prompt_requires_a_user_selection(self):
+        from io import StringIO
+        from featherfan.pane_setup import prompt
+
+        panes = ["block:one", "block:two"]  # Already validated by the adapter.
+        output = StringIO()
+        self.assertEqual(prompt(panes, StringIO("2\n"), output), "block:two")
+        self.assertIn("1. block:one", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "no pane selected"):
+            prompt(panes, StringIO("\n"), StringIO())
 
     def test_configure_leaves_existing_profile_untouched(self):
         self.assertEqual(self.configure().returncode, 0)
