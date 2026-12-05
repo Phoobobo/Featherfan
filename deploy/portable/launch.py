@@ -29,6 +29,8 @@ def check(bundle, scratch):
     for arg in args:
         subprocess.run([bundle / "featherfan", *arg], env=env, cwd=scratch,
                        stdout=subprocess.DEVNULL, check=True, timeout=60)
+    subprocess.run([bundle / "bin" / "ff", "--version"], env=env, cwd=scratch,
+                   stdout=subprocess.DEVNULL, check=True, timeout=60)
 
 
 def publish(prefix, bundle, *, initial):
@@ -51,6 +53,9 @@ def publish(prefix, bundle, *, initial):
                 (bin_dir / name).symlink_to("featherfan")
         pointer = stage / "current"
         pointer.symlink_to(Path("releases") / commit)
+        short = prefix / "bin" / "ff"
+        if not os.path.lexists(short):
+            short.symlink_to("../current/featherfan")
         pointer.replace(prefix / "current")
     print(f"Installed Featherfan {commit}: {prefix / 'bin' / 'featherfan'}")
 

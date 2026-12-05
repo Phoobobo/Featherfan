@@ -14,10 +14,9 @@
 
 ```sh
 curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh
-"$HOME/.local/share/featherfan-portable/bin/featherfan" --version
 ```
 
-安装不会改动已有 CLI 或私有状态。升级时在同一命令末尾将 `sh` 换成 `sh -s -- --update`。[固定版本、手动校验和离线安装](docs/portable-macos.md)。
+默认前缀安装后，新开的 zsh 可运行 `ff --version` 或 `featherfan --version`。安装器把路径追加在末尾，不覆盖已有同名命令，也不改变私有状态。当前窗口可运行 `export PATH="$PATH:$HOME/.local/share/featherfan-portable/bin"`。升级时在安装命令末尾将 `sh` 换成 `sh -s -- --update`。[Shell 设置、固定版本和离线安装](docs/portable-macos.md)。
 
 ### 源码安装（其他平台或指定开发提交）
 

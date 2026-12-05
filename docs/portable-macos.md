@@ -12,10 +12,18 @@ archive 自带串门、张罗、捎话和统一入口，含 CPython 3.12.13、�
 
 ```sh
 curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh
-"$HOME/.local/share/featherfan-portable/bin/featherfan" --version
 ```
 
-固定版本时，用 Release 页列出的 `releases/download/<tag>/install-macos.sh` 地址。想先审阅脚本，可以下载后再 `sh ./install-macos.sh`；自定义目录用 `sh -s -- --prefix /absolute/private/path`。首次安装用新的或空的 `0700` 私有目录；脚本不会改 PATH、覆盖旧安装、自动更新或启动服务。
+打开一个新的 zsh 后，可用 `ff --version` 或 `featherfan --version`。`ff` 是同一 CLI 的短入口。安装器在默认前缀且 `SHELL` 为 zsh 时，向 `~/.zshrc`（或已导出的 `$ZDOTDIR/.zshrc`）追加一次带标记的 PATH 设置；不改已有内容、不跟随 `.zshrc` 符号链接，也不抢占此前的同名命令。当前 zsh 不会被子进程修改，若不想新开窗口，可运行：
+
+```sh
+export PATH="$PATH:$HOME/.local/share/featherfan-portable/bin"
+ff --version
+```
+
+不希望安装器改 shell 配置，使用 `sh -s -- --no-shell-setup`。非 zsh、自定义 `--prefix` 或使用符号链接管理 `.zshrc` 时，手动追加 `<prefix>/bin` 或使用绝对入口。也可删除 `.zshrc` 中标记的 Featherfan 区块取消自动添加。
+
+固定版本时，用 Release 页列出的 `releases/download/<tag>/install-macos.sh` 地址。想先审阅脚本，可以下载后再 `sh ./install-macos.sh`；自定义目录用 `sh -s -- --prefix /absolute/private/path`。首次安装用新的或空的 `0700` 私有目录；脚本不会覆盖其他旧安装、自动更新或启动服务。
 
 显式升级时使用同一个官方入口，追加 `--update`（自定义前缀时同时带上原 `--prefix`）：
 
@@ -43,7 +51,7 @@ ff="$prefix/bin/featherfan"
 "$ff" shaohua --help
 ```
 
-首次安装用新建或空的 `0700` 私有目录。可以固定使用绝对入口；安装不编辑 shell 配置、不改默认 CLI，也不启动服务。用同目录的 `chuanmen`、`zhangluo` 和 `shaohua` 可直接调用模块。核对完可移除刚才解开的临时副本。
+首次安装用新建或空的 `0700` 私有目录。手动离线安装不编辑 shell 配置、不改默认 CLI，也不启动服务。同目录的 `ff` 与 `featherfan` 等效；`chuanmen`、`zhangluo` 和 `shaohua` 可直接调用各模块。核对完可移除刚才解开的临时副本。
 
 升级时从同一官方来源取得新 archive 和该资产公布的 SHA-256，把路径和 64 位十六进制摘要传给已安装的入口：
 
@@ -69,4 +77,4 @@ sh deploy/portable/build.sh HEAD "$out/b"
 sh ci/check.sh portable "$out"/a/*.tar.gz "$out"/b/*.tar.gz
 ```
 
-复验用全新的 HOME、临时目录及空 PATH。把生成的 Release 脚本送进 `sh -s`，用 `--archive` 提供 A/B 两个本地归档，验证首次安装、显式升级和同版本重复安装，并核对 manifest 和模块入口、生成独立串门配置。这个离线检查不验证 GitHub 下载 URL；正式发布后应另从官方 URL 复验。用已安装的入口和打包的张罗 HTTP/SQLite 代码开单、保存计划，升级到 B 后读取同一订单的 ID、revision、状态和计划，核对串门配置未变。只调用本次 loopback 测试服务；串门只解析配置，不访问宿主窗格，不做真实派工。这是隔离环境证据，不等于裸机或新 VM 的独立验收，也不等于[云端 GrokBot/Dots 真人验收](manual-acceptance.md)。
+复验用全新的 HOME、临时目录及空 PATH。把生成的 Release 脚本送进 `sh -s`，用 `--archive` 提供 A/B 两个本地归档，验证首次安装、显式升级和同版本重复安装，并核对 manifest 和模块入口、生成独立串门配置。另用隔离的 zsh 配置验证默认 PATH、短入口、跳过配置和同名命令优先级。这个离线检查不验证 GitHub 下载 URL；正式发布后应另从官方 URL 复验。用已安装的入口和打包的张罗 HTTP/SQLite 代码开单、保存计划，升级到 B 后读取同一订单的 ID、revision、状态和计划，核对串门配置未变。只调用本次 loopback 测试服务；串门只解析配置，不访问宿主窗格，不做真实派工。这是隔离环境证据，不等于裸机或新 VM 的独立验收，也不等于[云端 GrokBot/Dots 真人验收](manual-acceptance.md)。

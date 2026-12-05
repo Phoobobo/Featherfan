@@ -4,6 +4,7 @@ set -eu
 fail() { printf 'featherfan: %s\n' "$*" >&2; exit 1; }
 [ "$(/usr/bin/uname -s):$(/usr/bin/uname -m)" = Darwin:arm64 ] || fail 'this bundle requires native macOS arm64'
 entry=${0##*/}
+[ "$entry" != ff ] || entry=featherfan
 here=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd -P)
 prefix=
 if [ -f "$here/release.json" ]; then
