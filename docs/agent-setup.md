@@ -56,6 +56,31 @@ featherfan shaohua --help
 
    仅当 `status` 返回预期 backend、pane_id 和 `ready=true` 时派工。若采用仅限本机的张罗工单接口，从本次机器的 operator runner 就能调用，无需外部 webhook URL。
 
+### Rex：列出、选择或新建窗格
+
+以下是本机操作者的配置命令，只作用于你明确授权的一个 Rex session 和标签页（window）。从 Rex 提供的地址取得完整 ID，不使用默认焦点或跨 session 查询。`panes` 只输出窗格 ID，不读取终端内容：
+
+```sh
+featherfan panes --session "$REX_SESSION_ID" --window "$REX_WINDOW_ID"
+```
+
+可从列表复制 ID 给原有 `configure --pane`，也可在交互终端直接选编号（回车取消）：
+
+```sh
+featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
+  --window "$REX_WINDOW_ID" --choose-pane --agent codex --target ff-accept
+```
+
+要开一个新 worker，给出同标签页内的精确锚点和绝对工作目录。此命令直接启动你选的已安装 `codex`、`grok` 或 `pi`，不启动协调器，也不发任务：
+
+```sh
+featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
+  --window "$REX_WINDOW_ID" --create-pane --anchor "$REX_ANCHOR_ID" \
+  --cwd "$WORKER_DIR" --agent codex --target ff-accept
+```
+
+成功后 profile 绑定 Rex 回执中的新 pane ID，现有 profile 不会被覆盖。只有 `chuanmen status ff-accept` 确认就绪后才派工。若创建回执不确定，先查看该授权标签页，别直接重试；如果窗格已创建，可用原有 `--pane` 方式关联。Herdr 和 Herdr Core 仍使用显式 `--pane`。这些命令不通过 Dots 或远程工单接口开放。
+
 ## 连接 ChatGPT Dots
 
 准备一个独立的 HTTPS origin、到本机 Shaohua 的 HTTPS 反向代理，以及 ChatGPT 这次 MCP 注册给出的准确 callback。endpoint 是该 origin 下的 `/mcp`。在首次 `featherfan configure` 命令末尾追加：

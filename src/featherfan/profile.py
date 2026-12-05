@@ -1,4 +1,4 @@
-"""Prepare a local operator profile without discovering panes or starting services."""
+"""Prepare a local operator profile; only explicit Rex setup can discover or start a pane."""
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,19 @@ def write_env(path, values, *, unset=()):
 
 
 def create_profile(options, module_program):
-    target = {"backend": options.backend, "pane": options.pane, "agent": options.agent}
+    provision = options.choose_pane or options.create_pane
+    if provision:
+        from . import pane_setup
+        if options.backend != "rex":
+            raise ValueError("interactive selection and creation currently require --backend rex")
+        pane_setup.scope(options.session, options.window)
+    elif options.window is not None:
+        raise ValueError("--window requires --choose-pane or --create-pane")
+    if not options.create_pane and (options.anchor is not None or options.cwd is not None):
+        raise ValueError("--anchor and --cwd require --create-pane")
+    # Validate the profile schema before any host operation; this placeholder is never published.
+    pane = "block:00000000-0000-0000-0000-000000000000" if provision else options.pane
+    target = {"backend": options.backend, "pane": pane, "agent": options.agent}
     if options.session:
         target["session"] = options.session
     if not 1 <= options.port <= 65535:
@@ -81,8 +93,24 @@ def create_profile(options, module_program):
         if not shaohua:
             inherited += ("FEATHERFAN_BRIDGE_TOKEN", "FEATHERFAN_ZHANGLUO_TARGETS")
         write_env(stage / "coordinator.sh", coordinator, unset=inherited)
-        # Publish a complete profile in one rename. An existing nonempty profile is preserved.
-        stage.rename(profile)
-    print(json.dumps({"profile": str(profile), "target": options.target,
-                      "coordinator": endpoint, "dots_configured": bool(shaohua)}, ensure_ascii=False))
+        if provision:
+            if options.create_pane:
+                target["pane"] = pane_setup.create_pane(options.session, options.window, options.anchor,
+                                                       options.cwd, options.agent)
+            else:
+                target["pane"] = pane_setup.choose_pane(options.session, options.window)
+        try:
+            if provision:
+                panes.write_text(json.dumps({"targets": {options.target: target}}, indent=2) + "\n", encoding="utf-8")
+            # Publish a complete profile in one rename. An existing nonempty profile is preserved.
+            stage.rename(profile)
+        except OSError as exc:
+            if options.create_pane:
+                raise ValueError(f"Rex created {target['pane']} but could not publish the profile; use --pane to associate it") from exc
+            raise
+    result = {"profile": str(profile), "target": options.target,
+              "coordinator": endpoint, "dots_configured": bool(shaohua)}
+    if provision:
+        result["pane_id"] = target["pane"]
+    print(json.dumps(result, ensure_ascii=False))
     return 0
