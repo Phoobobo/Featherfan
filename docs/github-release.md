@@ -1,42 +1,27 @@
 # 发布 macOS arm64 预构建包
 
-这是维护者流程；安装用户只需[一行安装命令](portable-macos.md#一行安装不需要-clone)。当前只发布原生 macOS arm64。不要把 PR artifact 当成 GitHub Release，也不要使用来自 fork 或未合入分支的构建。
+安装和升级都使用[官方 Release 的一行命令](portable-macos.md#一行安装不需要-clone)，默认从 GitHub `releases/latest` 下载安装脚本。当前只发布原生 macOS arm64。
 
-1. 在官方仓库选取已合入 `trunk` 的提交和同一 SHA 的成功 `Featherfan macOS arm64 bundle` **push** 运行。确认该运行的预构建包安装与升级检查成功。
-2. 从该运行下载 `featherfan-darwin-arm64`，准备版本固定的脚本和归档。以下变量由发布者按成功运行填写；示例版本 `v0.1.0` 必须尚未使用。
+## 提升版本
 
-   ```sh
-   set -eu
-   repo=Phoobobo/Featherfan
-   tag=v0.1.0
-   run=REPLACE_WITH_TRUNK_BUILD_RUN_ID
-   commit=REPLACE_WITH_FULL_TRUNK_COMMIT
-   test "$(gh run view "$run" -R "$repo" --json workflowName,headBranch,headSha,event,conclusion \
-     --jq '[.workflowName,.headBranch,.headSha,.event,.conclusion] | join("|")')" \
-     = "Featherfan macOS arm64 bundle|trunk|$commit|push|success"
-   stage=$(mktemp -d)
-   gh run download "$run" -R "$repo" -n featherfan-darwin-arm64 -D "$stage/artifact"
-   archive="featherfan-$commit-darwin-arm64.tar.gz"
-   sh deploy/release/prepare-macos.sh "$tag" "$stage/artifact/$archive" "$stage/assets"
-   cp "$stage/artifact/release.json" "$stage/artifact/acceptance.txt" "$stage/assets/"
-   ```
+1. 通过 PR 将 `deploy/release/version.txt` 改为尚未使用且高于所有已发布稳定版的版本。文件只写一行 `vMAJOR.MINOR.PATCH`，例如从现有的 `v0.1.0` 提升至 `v0.1.1`。各段使用十进制数字且无前导零，版本号不带预发布或构建后缀。
+2. 合入官方仓库的 `trunk`。等该次 `push` 的 `Featherfan macOS arm64 bundle` 工作流成功，再查看 `Publish Featherfan macOS arm64 release` 工作流。发布使用通过离线安装和升级验收的同一提交及其构建产物。保留当前版本号即可继续合入常规变更。
+3. 在 GitHub Releases 确认新版本标为 **Latest**，tag 指向已验收的提交，且包含 `install-macos.sh`、归档、归档的 `.sha256`、`release.json` 和 `acceptance.txt`。安装脚本固定下载该版本的归档。`acceptance.txt` 记录实测 macOS 版本和验收结果，范围为离线安装和升级。
 
-3. 确认版本、资产和验收记录后，使用官方 GitHub Release 发布。不要通过覆盖同一 tag 的资产来更新安装脚本或归档；新内容走新版本。
+如需复验公开下载，在 macOS arm64 上使用新的临时前缀。将 `commit` 设为已验收的完整 SHA。
 
-   ```sh
-   gh release create "$tag" -R "$repo" --target "$commit" --title "Featherfan $tag" --latest \
-     --notes-file /absolute/path/to/release-notes.md "$stage"/assets/*
-   ```
+```sh
+prefix=$(mktemp -d)
+curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh \
+  | sh -s -- --prefix "$prefix"
+test "$("$prefix/bin/featherfan" --version)" = "Featherfan $commit"
+"$prefix/bin/featherfan" --release-info
+```
 
-   Release notes 应列出实测 OS/架构、版本固定的安装 URL、归档和 `release.json`、SHA-256 的用途，并说明不包含 GrokBot/Dots 真人验收。`--latest` 仅用于可作为默认入口的稳定 Release。
-4. 发布后在全新临时目录用公开 URL 验证实际下载和安装，避免改动本机原有安装：
+固定版本可用 `releases/download/<tag>/install-macos.sh` 复验。先将上一版安装到另一个新的临时前缀，再用 `releases/latest` 的安装脚本和 `--update` 验证升级。
 
-   ```sh
-   prefix=$(mktemp -d)
-   curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh \
-     | sh -s -- --prefix "$prefix"
-   test "$("$prefix/bin/featherfan" --version)" = "Featherfan $commit"
-   "$prefix/bin/featherfan" --release-info
-   ```
+## 恢复失败的发布
 
-   另可用 `releases/download/<tag>/install-macos.sh` 复核固定版本。用隔离前缀里的上一版验证线上 `--update`；不要用生产前缀。安验完可移除本次 `stage`、`prefix`，它们只包含本次打包和安装文件。
+- 如果构建失败，修复后通过 PR 合入并查看新提交的构建，或在当前提交上重跑原 `push` 构建。若原 artifact 已过期，保留版本号，通过新的 `trunk` 提交重新构建。发布器只接受官方仓库成功完成的 `trunk` push 构建，`workflow_dispatch` 构建无法触发发布。
+- 如果发布工作流失败且尚未创建同版本的草稿、Release 或 tag，可以重新运行发布工作流，前提是成功的构建仍对应当前 `trunk`，其 artifact 仍有效。若 `trunk` 已推进，保留版本号并查看新提交对应的构建和发布结果。旧提交的发布运行会跳过。
+- 如果同版本已有草稿或 tag，保留它们供排查，修复问题并通过 PR 提升到新的未使用版本。上传中断或上传期间 `trunk` 推进都可能留下草稿。已发布的版本始终保留原有资产，修复也通过新版本交付。
