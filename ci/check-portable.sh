@@ -38,6 +38,7 @@ run_order create
 clean /bin/sh -s -- --update --prefix "$prefix" --archive "$work/b/${2##*/}" < "$work/b/install-macos.sh"
 clean /bin/sh -s -- --prefix "$prefix" --archive "$work/b/${2##*/}" < "$work/b/install-macos.sh"
 version_b=$(clean "$ff" --version)
+[ "$(clean "$prefix/bin/ff" --version)" = "$version_b" ]
 [ "$version_a" != "$version_b" ]
 clean "$ff" --release-info
 cmp "$work/panes-before.json" "$profile/panes.json"
@@ -45,3 +46,29 @@ run_order show
 clean "$prefix/bin/shaohua" --help >/dev/null
 clean "$prefix/bin/zhangluo" --help >/dev/null
 printf 'PASS: %s -> %s; pane config and SQLite order preserved; no toolchain on PATH\n' "$version_a" "$version_b"
+
+# Verify a new interactive zsh without touching the caller's startup files.
+dotdir="$work/zsh config"
+mkdir "$dotdir"
+zsh_env() {
+    clean /usr/bin/env SHELL=/bin/zsh ZDOTDIR="$dotdir" "$@"
+}
+archive_b=$work/b/${2##*/}
+installer_b=$work/b/install-macos.sh
+zsh_env /bin/sh -s -- --no-shell-setup --archive "$archive_b" < "$installer_b"
+[ ! -e "$dotdir/.zshrc" ]
+printf '%s\n' '# existing local zsh settings' > "$dotdir/.zshrc"
+zsh_env /bin/sh -s -- --archive "$archive_b" < "$installer_b"
+cp "$dotdir/.zshrc" "$work/zshrc-once"
+zsh_env /bin/sh -s -- --archive "$archive_b" < "$installer_b"
+cmp "$dotdir/.zshrc" "$work/zshrc-once"
+[ "$(/usr/bin/head -n 1 "$dotdir/.zshrc")" = '# existing local zsh settings' ]
+zsh_env /bin/zsh -di -c '
+    [[ "$(command -v ff)" == "$HOME/.local/share/featherfan-portable/bin/ff" ]] &&
+    [[ "$(ff --version)" == "$1" && "$(featherfan --version)" == "$1" ]]
+' zsh "$version_b"
+# An existing ff earlier on PATH keeps precedence.
+printf '#!/bin/sh\nprintf "existing ff\\n"\n' > "$work/no-tools/ff"
+chmod 700 "$work/no-tools/ff"
+zsh_env /bin/zsh -di -c '[[ "$(ff)" == "existing ff" ]]'
+printf 'PASS: zsh PATH setup, ff entry, opt-out and existing command precedence\n'

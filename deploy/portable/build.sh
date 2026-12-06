@@ -39,7 +39,7 @@ bundle=$work/$name
 mkdir -p "$bundle/app/zhangluo" "$bundle/bin" "$bundle/runtime/node/bin"
 install -m 755 "$here/featherfan" "$bundle/featherfan"
 cp "$here/launch.py" "$src/LICENSE" "$bundle/"
-for mod in chuanmen zhangluo shaohua; do
+for mod in ff chuanmen zhangluo shaohua; do
     ln -s ../featherfan "$bundle/bin/$mod"
 done
 cp -R "$src/src/featherfan" "$src/modules/chuanmen/src/chuanmen" "$src/modules/shaohua/src/dots_bridge" "$bundle/app/"
