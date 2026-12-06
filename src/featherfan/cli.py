@@ -34,19 +34,20 @@ def parser():
     panes = commands.add_parser("panes", help="list exact pane IDs in one authorized Rex window")
     panes.add_argument("--session", required=True, help="exact Rex session ID")
     panes.add_argument("--window", required=True, help="exact Rex window ID")
+    commands.add_parser("sessions", help="list Rex sessions that can be taken over")
     configure = commands.add_parser("configure", help="prepare a private profile for one authorized pane")
     configure.add_argument("--dir", type=Path, required=True, help="new private profile directory")
     configure.add_argument("--target", default="ff-accept", help="local alias for this worker")
     configure.add_argument("--backend", required=True, choices=("rex", "herdr", "hc"))
-    worker = configure.add_mutually_exclusive_group(required=True)
+    worker = configure.add_mutually_exclusive_group()
     worker.add_argument("--pane", help="exact authorized worker pane/block ID")
     worker.add_argument("--choose-pane", action="store_true", help="choose a pane interactively in the specified Rex window")
     worker.add_argument("--create-pane", action="store_true", help="start the selected agent in a new split in the specified Rex window")
-    configure.add_argument("--session", help="exact Rex session ID")
+    configure.add_argument("--session", help="exact Rex session ID; alone, takes over that session's agent")
     configure.add_argument("--window", help="exact Rex window ID for selection or creation")
     configure.add_argument("--anchor", help="exact Rex block ID to split when creating a worker")
     configure.add_argument("--cwd", type=Path, help="absolute working directory for a new worker")
-    configure.add_argument("--agent", required=True, help="agent running in the target pane")
+    configure.add_argument("--agent", help="agent running in the target; required when a Rex session has several")
     configure.add_argument("--port", default=47231, type=int, help="Zhangluo loopback port")
     configure.add_argument("--dots-port", type=int, help="Shaohua loopback port (default 8765)")
     configure.add_argument("--dots-origin", help="dedicated public HTTPS origin for OAuth")
@@ -133,6 +134,10 @@ def main(argv=None):
             from .pane_setup import list_panes
             items = list_panes(options.session, options.window)
             print(json.dumps({"backend": "rex", "session": options.session, "window": options.window, "panes": items}))
+            return 0
+        if options.action == "sessions":
+            from .pane_setup import list_takeover_sessions
+            print(json.dumps({"backend": "rex", "sessions": list_takeover_sessions()}))
             return 0
         if options.action == "configure":
             from .profile import create_profile

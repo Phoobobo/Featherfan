@@ -19,7 +19,7 @@ Point `FEATHERFAN_PANES` to an absolute path to a local JSON file:
 }
 ```
 
-Use the exact IDs of panes you have set aside for agent communication. Aliases are case-sensitive, start with an ASCII letter or digit, and may contain up to 40 ASCII letters, digits, dots, hyphens or underscores. The optional `agent` defaults to `codex`. Chuanmen recognizes Codex, Grok and Pi. Other apps need a matching foreground process and backend agent status. Local binaries are found on `PATH` or set through `REX_BIN_PATH`, `HC_BIN_PATH`, and `HERDR_BIN_PATH`. If the hc core uses an explicit socket, pass `HC_SOCKET` from that core's environment.
+Use the exact IDs of panes you have set aside for agent communication. Aliases are case-sensitive, start with an ASCII letter or digit, and may contain up to 40 ASCII letters, digits, dots, hyphens or underscores. The optional `agent` defaults to `codex`. Chuanmen recognizes Codex, Grok, and Pi, including their packaged binary names. On Rex, another app matches when `program_status` `app` or `effective_app` equals the configured agent, the foreground pid owns that record, and the foreground process is not a shell (`zsh`, `bash`, `ssh`, and `login` included). The binary may differ: Antigravity reports `app` `antigravity` while its argv0 is `agy`. Local binaries are found on `PATH` or set through `REX_BIN_PATH`, `HC_BIN_PATH`, and `HERDR_BIN_PATH`. If the hc core uses an explicit socket, pass `HC_SOCKET` from that core's environment.
 
 ```sh
 chuanmen targets

@@ -19,19 +19,28 @@ def write_env(path, values, *, unset=()):
 
 
 def create_profile(options, module_program):
+    from . import pane_setup
     provision = options.choose_pane or options.create_pane
+    takeover = options.pane is None and not provision
     if provision:
-        from . import pane_setup
         if options.backend != "rex":
             raise ValueError("interactive selection and creation currently require --backend rex")
         pane_setup.scope(options.session, options.window)
+    elif takeover:
+        if options.window is not None:
+            raise ValueError("--window requires --choose-pane or --create-pane")
+        if options.backend != "rex" or not options.session:
+            raise ValueError("provide --pane, or --backend rex with an exact --session to take over")
     elif options.window is not None:
         raise ValueError("--window requires --choose-pane or --create-pane")
     if not options.create_pane and (options.anchor is not None or options.cwd is not None):
         raise ValueError("--anchor and --cwd require --create-pane")
-    # Validate the profile schema before any host operation; this placeholder is never published.
+    if not takeover and not options.agent:
+        raise ValueError("--agent is required")
+    # Placeholder until creation or selection returns a real block. It is never published.
+    agent = options.agent
     pane = "block:00000000-0000-0000-0000-000000000000" if provision else options.pane
-    target = {"backend": options.backend, "pane": pane, "agent": options.agent}
+    target = {"backend": options.backend, "pane": pane, "agent": agent}
     if options.session:
         target["session"] = options.session
     if not 1 <= options.port <= 65535:
@@ -56,6 +65,12 @@ def create_profile(options, module_program):
     profile = options.dir.expanduser().absolute()
     if os.path.lexists(profile):
         raise ValueError("profile path already exists; reuse the profile or choose a new directory")
+    if options.create_pane:
+        pane_setup.launch_binary(options.agent)
+    if takeover:
+        pane, agent = pane_setup.bind_session(options.session, options.agent)
+        target["pane"] = pane
+        target["agent"] = agent
     profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     endpoint = f"http://127.0.0.1:{options.port}"
     # Validate using the actual Chuanmen configuration parser before publishing anything.
