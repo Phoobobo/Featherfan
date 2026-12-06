@@ -28,9 +28,15 @@ pane = os.environ["STUB_PANE"]
 session = os.environ["STUB_SESSION"]
 pid = 13
 agent = os.environ.get("STUB_AGENT", "codex")
-process = {"pid": pid, "name": "node" if agent == "pi" else agent}
-if mode == "shell":
+owner_pid = pid
+if os.environ.get("STUB_PROCESS"):
+    process = json.loads(os.environ["STUB_PROCESS"])
+    owner_pid = process["pid"]
+elif mode == "shell":
     process = {"pid": 14, "name": "zsh"}
+else:
+    process = {"pid": pid, "name": "node" if agent == "pi" else agent}
+app = os.environ.get("STUB_APP", agent)
 
 def grok_screen(prompt=""):
     # Synthetic layouts from Grok's prompt_widget, render.rs and minimal live.rs.
@@ -198,10 +204,13 @@ if name == "rex":
     if method == "process":
         val = {"foreground": process, "last_exit": None}
     elif method == "program_status":
-        val = {"records": [{
-            "app": agent, "owner": {"pid": pid, "name": process["name"]},
+        record = {
+            "app": app, "owner": {"pid": owner_pid, "name": process.get("name", "")},
             "state": "working" if mode == "working" else "idle",
-        }]}
+        }
+        if os.environ.get("STUB_EFFECTIVE_APP"):
+            record["effective_app"] = os.environ["STUB_EFFECTIVE_APP"]
+        val = {"records": [record]}
     elif method == "input_mode":
         val = {"echo": False, "canonical": False}
     elif method == "size":
@@ -638,6 +647,44 @@ class ChuanmenTest(unittest.TestCase):
             self.call("targets", code=1)["error"]["code"], "invalid_config"
         )
         self.assertTrue(self.call("help")["ok"])
+
+    def test_shell_names_are_not_agents(self) -> None:
+        for name in ("zsh", "bash", "ssh", "login"):
+            with self.subTest(name=name):
+                self.target("rex")
+                data = json.loads(self.config.read_text())
+                data["targets"]["writer"]["agent"] = name
+                self.config.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(
+                    self.call("targets", code=1)["error"]["code"], "invalid_config"
+                )
+
+    def test_rex_antigravity_matches_status_app_when_argv0_differs(self) -> None:
+        self.target("rex", "antigravity")
+        self.env["STUB_PROCESS"] = json.dumps(
+            {"pid": 13, "name": "agy", "argv0": "/Applications/agy", "path": "/opt/agy"}
+        )
+        status = self.call("status", "writer")
+        self.assertEqual((status["state"], status["ready"]), ("idle", True))
+        self.env["STUB_PROCESS"] = json.dumps(
+            {"pid": 13, "name": "helper", "argv0": "helper"}
+        )
+        self.env["STUB_APP"] = "other"
+        self.env["STUB_EFFECTIVE_APP"] = "antigravity"
+        status = self.call("status", "writer")
+        self.assertEqual((status["state"], status["ready"]), ("idle", True))
+
+    def test_rex_status_app_does_not_make_a_shell_an_agent(self) -> None:
+        self.target("rex", "antigravity")
+        for name in ("zsh", "bash", "ssh", "login"):
+            with self.subTest(name=name):
+                self.env["STUB_PROCESS"] = json.dumps(
+                    {"pid": 13, "name": name, "argv0": name}
+                )
+                self.assertEqual(
+                    self.call("status", "writer", code=1)["error"]["code"],
+                    "agent_mismatch",
+                )
 
 
 if __name__ == "__main__":

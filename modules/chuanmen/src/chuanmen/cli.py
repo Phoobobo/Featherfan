@@ -21,6 +21,7 @@ from .bac.peer import (
     line_count,
     matches_app,
     matches_process,
+    non_shell_foreground,
     readiness,
     run_backend,
     state_word,
@@ -190,7 +191,11 @@ def rex_identity(target: Target) -> tuple[dict, str, bool]:
         and owner.get("pid") == foreground.get("pid")
         and matches_app(root.get("effective_app") or root.get("app"), target.agent)
     )
-    if not matches_process(foreground, target.agent, reported=reported):
+    # Status app plus the owning pid is enough. argv0 may differ, as with
+    # app antigravity and the agy binary. Shells never qualify.
+    if not matches_process(foreground, target.agent, reported=reported) and not (
+        reported and non_shell_foreground(foreground)
+    ):
         raise PeerError(
             "agent_mismatch", "Rex could not confirm the configured foreground agent"
         )

@@ -26,6 +26,8 @@ SHELLS = {
     "nu",
     "pwsh",
     "cmd",
+    "ssh",
+    "login",
 }
 
 
@@ -121,6 +123,8 @@ AGENT_IDENTITIES = {
     },
     "grok": {"grok", "grok-build", "grok-cli"},
     "pi": {"pi", "pi.js", "pi-coding-agent", "pi-agent"},
+    # The Antigravity CLI reports app=antigravity and starts as argv0 agy.
+    "antigravity": {"antigravity", "agy"},
 }
 
 
@@ -232,16 +236,27 @@ def matches_app(value: object, agent: str) -> bool:
     return isinstance(value, str) and value in AGENT_IDENTITIES.get(agent, {agent})
 
 
-def matches_process(process: object, agent: str, *, reported: bool = False) -> bool:
+def process_names(process: object) -> set[str]:
+    if not isinstance(process, dict):
+        return set()
+    return {process_basename(process.get(key)) for key in ("name", "path", "argv0")}
+
+
+def non_shell_foreground(process: object) -> bool:
+    """A live foreground whose name, path, and argv0 are not shells."""
     if (
         not isinstance(process, dict)
         or type(process.get("pid")) is not int
         or process["pid"] <= 0
     ):
         return False
-    names = {process_basename(process.get(key)) for key in ("name", "path", "argv0")}
-    if names & SHELLS:
+    return not process_names(process) & SHELLS
+
+
+def matches_process(process: object, agent: str, *, reported: bool = False) -> bool:
+    if not non_shell_foreground(process):
         return False
+    names = process_names(process)
     identities = AGENT_IDENTITIES.get(agent, {agent})
     if names & identities or process_basename(process.get("script")) in identities:
         return True

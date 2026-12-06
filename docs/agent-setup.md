@@ -56,22 +56,39 @@ featherfan shaohua --help
 
    仅当 `status` 返回预期 backend、pane_id 和 `ready=true` 时派工。若采用仅限本机的张罗工单接口，从本次机器的 operator runner 就能调用，无需外部 webhook URL。
 
-### Rex：列出、选择或新建窗格
+### Rex：按 session 接管
 
-以下是本机操作者的配置命令，只作用于你明确授权的一个 Rex session 和标签页（window）。从 Rex 提供的地址取得完整 ID，不使用默认焦点或跨 session 查询。`panes` 只输出窗格 ID，不读取终端内容：
+`featherfan sessions` 列出可以接管的 Rex session。每条只有 session ID 和其中的 agent 名，没有 window 或 pane ID。只有 shell（包括 zsh、bash、ssh、login）的 session 不会出现。命令不读取终端内容，也不使用当前焦点：
+
+```sh
+featherfan sessions
+```
+
+一个 session 里只有一个非 shell agent 时，直接绑定该窗格，不必先写 `--agent`：
+
+```sh
+featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
+  --target ff-accept
+```
+
+同一个 session 里有多个 agent（例如 Codex 和 antigravity）时必须带 `--agent`，名字要与其中一个完全一致。缺少、对不上，或不止一个匹配时，命令失败，错误里只列出 agent 名：
+
+```sh
+featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
+  --agent antigravity --target ff-accept
+```
+
+Antigravity 的状态名是 `antigravity`，可执行文件是 `agy`。配置里保存的仍是 Chuanmen 需要的 session 和 pane ID；选择过程本身不要求操作者提供 window 或 pane。
+
+已经知道 window 时，`panes` 仍只输出该标签页的 pane ID。交互选择（回车取消）也还在：
 
 ```sh
 featherfan panes --session "$REX_SESSION_ID" --window "$REX_WINDOW_ID"
-```
-
-可从列表复制 ID 给原有 `configure --pane`，也可在交互终端直接选编号（回车取消）：
-
-```sh
 featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
   --window "$REX_WINDOW_ID" --choose-pane --agent codex --target ff-accept
 ```
 
-要开一个新 worker，给出同标签页内的精确锚点和绝对工作目录。此命令直接启动你选的已安装 `codex`、`grok` 或 `pi`，不启动协调器，也不发任务：
+要开一个新 worker，给出同标签页内的精确锚点和绝对工作目录。`--agent` 可以是任何已安装的非 shell 程序；`antigravity` 会启动 `agy`。此命令不启动协调器，也不发任务：
 
 ```sh
 featherfan configure --dir "$profile" --backend rex --session "$REX_SESSION_ID" \
