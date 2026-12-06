@@ -1,149 +1,116 @@
 name: Publish Featherfan macOS arm64 release
 on:
-  workflow_run:
-    workflows: [Featherfan macOS arm64 bundle]
-    branches: [trunk]
-    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable tag vMAJOR.MINOR.PATCH. Leave empty for the next patch after the latest stable release.'
+        required: false
+        type: string
+        default: ''
 
 permissions: {}
 
+concurrency:
+  group: featherfan-macos-release
+  cancel-in-progress: false
+
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require a manual run on trunk
+        run: |
+          if [[ $GITHUB_REPOSITORY != Phoobobo/Featherfan || $GITHUB_REF != refs/heads/trunk ]]; then
+            echo '::error::Run this workflow from Actions on trunk in Phoobobo/Featherfan. Write access is required, and the workflow file must already be on trunk.'
+            exit 1
+          fi
+
+  package:
+    needs: guard
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.3'
+          enable-cache: false
+      - name: Record the trunk commit
+        id: meta
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          printf '%s\n' "$sha" | grep -Eq '^[a-f0-9]{40}$'
+          test "$sha" = "$EXPECTED"
+          printf 'commit=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - name: Build the release archive and the upgrade baseline
+        run: |
+          baseline=a83cc761c0c210a2eb0cafabbc0cbb5184f86d17
+          sh deploy/portable/build.sh "$baseline" "$RUNNER_TEMP/portable-a"
+          sh deploy/portable/build.sh HEAD "$RUNNER_TEMP/portable-b"
+      - name: Verify offline installation and normal upgrade with no toolchain on PATH
+        run: |
+          set -o pipefail
+          sh ci/check.sh portable "$RUNNER_TEMP"/portable-a/*.tar.gz "$RUNNER_TEMP"/portable-b/*.tar.gz \
+            | tee "$RUNNER_TEMP/portable-b/acceptance.txt"
+      - name: Check the release archive set
+        run: |
+          sha=$(git rev-parse HEAD)
+          archive="featherfan-$sha-darwin-arm64.tar.gz"
+          dir="$RUNNER_TEMP/portable-b"
+          files=("$archive" "$archive.sha256" release.json acceptance.txt)
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(cd "$dir" && find . -type f -exec basename {} \; | sort)
+          (cd "$dir" && /usr/bin/shasum -a 256 -c "$archive.sha256")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: featherfan-darwin-arm64
+          path: ${{ runner.temp }}/portable-b/
+          if-no-files-found: error
+
   publish:
-    if: >-
-      github.repository == 'Phoobobo/Featherfan' &&
-      github.event.workflow_run.repository.id == github.event.repository.id &&
-      github.event.workflow_run.head_repository.id == github.event.repository.id &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'trunk' &&
-      github.event.workflow_run.conclusion == 'success'
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       actions: read
       contents: write
-    concurrency:
-      group: featherfan-macos-release
-      cancel-in-progress: false
     defaults:
       run:
         shell: bash
     env:
-      COMMIT: ${{ github.event.workflow_run.head_sha }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
-      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      COMMIT: ${{ needs.package.outputs.commit }}
+      TAG_INPUT: ${{ inputs.tag }}
       STABLE_TAG: '^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
     steps:
-      - name: Verify triggering run and current trunk
-        id: source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO_ID: ${{ github.event.repository.id }}
-        run: |
-          [[ $COMMIT =~ ^[a-f0-9]{40}$ && $RUN_ID =~ ^[1-9][0-9]*$ && $RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]
-          api="repos/$GITHUB_REPOSITORY"
-          tip=$(gh api "$api/git/ref/heads/trunk" --jq '.object.sha')
-          if [[ $tip != "$COMMIT" ]]; then
-            echo "Skipping $COMMIT because trunk is now $tip."
-            exit 0
-          fi
-          workflow_id=$(gh api "$api/actions/workflows/portable-macos.yml" --jq '.id')
-          timing=$(gh api "$api/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" | jq -er \
-            --arg sha "$COMMIT" --argjson run "$RUN_ID" --argjson attempt "$RUN_ATTEMPT" \
-            --argjson repo "$REPO_ID" --argjson workflow "$workflow_id" '
-              select(.id == $run and .run_attempt == $attempt and .workflow_id == $workflow
-                and .repository.id == $repo and .head_repository.id == $repo
-                and .event == "push" and .head_branch == "trunk" and .head_sha == $sha
-                and .status == "completed" and .conclusion == "success")
-              | [.run_started_at, .updated_at] | select(all(.[]; type == "string")) | @tsv')
-          read -r started finished <<< "$timing"
-          printf 'commit=%s\nstarted=%s\nfinished=%s\n' "$COMMIT" "$started" "$finished" >> "$GITHUB_OUTPUT"
-
+      - name: Require the built commit
+        run: printf '%s\n' "$COMMIT" | grep -Eq '^[a-f0-9]{40}$'
       - uses: actions/checkout@v6
-        if: steps.source.outputs.commit != ''
         with:
-          ref: ${{ steps.source.outputs.commit }}
+          ref: ${{ needs.package.outputs.commit }}
           persist-credentials: false
-
-      - name: Check the committed version
-        id: version
-        if: steps.source.outputs.commit != ''
+      - uses: actions/download-artifact@v6
+        with:
+          name: featherfan-darwin-arm64
+          path: ${{ runner.temp }}/macos-release/artifact
+      - name: Choose the tag and publish the checked archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          [[ $COMMIT =~ ^[a-f0-9]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$COMMIT"
-          mapfile -t versions < deploy/release/version.txt
-          if [[ ${#versions[@]} != 1 || ! ${versions[0]} =~ $STABLE_TAG ]]; then
-            echo '::error::deploy/release/version.txt must contain one stable vMAJOR.MINOR.PATCH tag.'
-            exit 1
-          fi
-          tag=${versions[0]}
-          if [[ $tag == v0.1.0 ]]; then
-            echo 'Skipping v0.1.0, the initial published version.'
-            exit 0
-          fi
-          # The GraphQL lookup also resolves the pending tag of a draft release.
-          existing=$(gh api graphql -f owner="$GITHUB_REPOSITORY_OWNER" -f repo="${GITHUB_REPOSITORY#*/}" -f tag="$tag" -f query='
-            query($owner: String!, $repo: String!, $tag: String!) {
-              repository(owner: $owner, name: $repo) { release(tagName: $tag) { databaseId } }
-            }' --jq '.data.repository.release.databaseId // empty')
-          if [[ -n $existing ]]; then
-            echo "Skipping $tag because a release already exists."
-            exit 0
-          fi
-          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Verify and prepare the accepted artifact
-        if: steps.version.outputs.tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO_ID: ${{ github.event.repository.id }}
-          STARTED: ${{ steps.source.outputs.started }}
-          FINISHED: ${{ steps.source.outputs.finished }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          api="repos/$GITHUB_REPOSITORY/actions"
-          artifact=$(gh api --paginate --slurp "$api/runs/$RUN_ID/artifacts?name=featherfan-darwin-arm64" | jq -er \
-            --arg sha "$COMMIT" --arg started "$STARTED" --arg finished "$FINISHED" \
-            --argjson run "$RUN_ID" --argjson repo "$REPO_ID" '
-              [.[].artifacts[]
-              | select(.name == "featherfan-darwin-arm64" and .expired == false
-                  and .created_at >= $started and .created_at <= $finished
-                  and .workflow_run.id == $run and .workflow_run.repository_id == $repo
-                  and .workflow_run.head_repository_id == $repo and .workflow_run.head_branch == "trunk"
-                  and .workflow_run.head_sha == $sha and (.digest | test("^sha256:[a-f0-9]{64}$")))]
-              | select(length == 1) | .[0]
-              | [.id, (.digest | sub("^sha256:"; ""))] | @tsv')
-          read -r artifact_id artifact_hash <<< "$artifact"
-          [[ $artifact_id =~ ^[1-9][0-9]*$ ]]
-          work="$RUNNER_TEMP/macos-release"
-          mkdir -p "$work/artifact"
-          gh api "$api/artifacts/$artifact_id/zip" > "$work/artifact.zip"
-          printf '%s  %s\n' "$artifact_hash" "$work/artifact.zip" | /usr/bin/shasum -a 256 -c
-
-          archive="featherfan-$COMMIT-darwin-arm64.tar.gz"
-          files=("$archive" "$archive.sha256" release.json acceptance.txt)
-          diff -u <(printf '%s\n' "${files[@]}" | sort) <(unzip -Z1 "$work/artifact.zip" | sort)
-          for file in "${files[@]}"; do
-            unzip -p "$work/artifact.zip" "$file" > "$work/artifact/$file"
-          done
-          sh deploy/release/prepare-macos.sh "$TAG" "$work/artifact/$archive" "$work/assets"
-          jq -se --arg sha "$COMMIT" '
-            length == 1 and (.[0] | .format == 1 and .platform == "darwin-arm64"
-              and .commit == $sha and .packaging_commit == $sha)
-          ' "$work/artifact/release.json" > /dev/null
-          tar -xOzf "$work/assets/$archive" featherfan-darwin-arm64/release.json | cmp "$work/artifact/release.json" -
-          read -r archive_hash _ < "$work/assets/$archive.sha256"
-          grep -Fxq arm64 "$work/artifact/acceptance.txt"
-          grep -Fxq "Archive B SHA-256: $archive_hash" "$work/artifact/acceptance.txt"
-          grep -Eq "^PASS: Featherfan [a-f0-9]{40} -> Featherfan $COMMIT;" "$work/artifact/acceptance.txt"
-          cp "$work/artifact/release.json" "$work/artifact/acceptance.txt" "$work/assets/"
-
-      - name: Stage assets and publish the stable release
-        if: steps.version.outputs.tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
           api="repos/$GITHUB_REPOSITORY"
           highest_stable_tag() {
             gh api --paginate --slurp "$api/releases?per_page=100" | jq -r --arg re "$STABLE_TAG" '
@@ -153,24 +120,71 @@ jobs:
           existing_tag() {
             gh api "$api/git/matching-refs/tags/$TAG" | jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .ref'
           }
+          release_id() {
+            gh api graphql -f owner="$GITHUB_REPOSITORY_OWNER" -f repo="${GITHUB_REPOSITORY#*/}" -f tag="$TAG" -f query='
+              query($owner: String!, $repo: String!, $tag: String!) {
+                repository(owner: $owner, name: $repo) { release(tagName: $tag) { databaseId } }
+              }' --jq '.data.repository.release.databaseId // empty'
+          }
+          assert_newer() {
+            local lower
+            lower=$(printf '%s\n' "$TAG" "$1" | sort -V | head -n 1)
+            if [[ $lower == "$TAG" ]]; then
+              echo "::error::Tag $TAG is not higher than the latest stable release $1."
+              exit 1
+            fi
+          }
 
-          highest=$(highest_stable_tag)
-          if [[ $(printf '%s\n' "$TAG" "$highest" | sort -V | head -n 1) == "$TAG" ]]; then
-            echo "Skipping $TAG because the highest stable release version is $highest."
-            exit 0
-          fi
           tip=$(gh api "$api/git/ref/heads/trunk" --jq '.object.sha')
           if [[ $tip != "$COMMIT" ]]; then
-            echo "Skipping $TAG because trunk is now $tip."
-            exit 0
+            echo "::error::Trunk is $tip, not the built commit $COMMIT."
+            exit 1
           fi
+          highest=$(highest_stable_tag)
+          tag=${TAG_INPUT//[[:space:]]/}
+          if [[ -z $tag ]]; then
+            ver=${highest#v}
+            IFS=. read -r major minor patch <<< "$ver"
+            [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ && $patch =~ ^[0-9]+$ ]]
+            tag=$(printf 'v%d.%d.%d' "$major" "$minor" "$((patch + 1))")
+          fi
+          if [[ ! $tag =~ $STABLE_TAG ]]; then
+            echo "::error::Tag must be one stable vMAJOR.MINOR.PATCH value."
+            exit 1
+          fi
+          TAG=$tag
+          assert_newer "$highest"
+          found=$(release_id)
           ref=$(existing_tag)
-          if [[ -n $ref ]]; then
-            echo "::error::Tag $TAG already exists. Use a new version."
+          if [[ -n $found || -n $ref ]]; then
+            echo "::error::Tag $TAG already has a release, draft, or git tag. Leave it for investigation and choose a new tag."
+            exit 1
+          fi
+
+          archive="featherfan-$COMMIT-darwin-arm64.tar.gz"
+          src="$RUNNER_TEMP/macos-release/artifact"
+          files=("$archive" "$archive.sha256" release.json acceptance.txt)
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(find "$src" -type f -exec basename {} \; | sort)
+          (cd "$src" && /usr/bin/shasum -a 256 -c "$archive.sha256")
+          sh deploy/release/prepare-macos.sh "$TAG" "$src/$archive" "$RUNNER_TEMP/macos-release/assets"
+          jq -se --arg sha "$COMMIT" '
+            length == 1 and (.[0] | .format == 1 and .platform == "darwin-arm64"
+              and .commit == $sha and .packaging_commit == $sha)
+          ' "$src/release.json" > /dev/null
+          tar -xOzf "$RUNNER_TEMP/macos-release/assets/$archive" featherfan-darwin-arm64/release.json | cmp "$src/release.json" -
+          read -r archive_hash _ < "$RUNNER_TEMP/macos-release/assets/$archive.sha256"
+          grep -Fxq arm64 "$src/acceptance.txt"
+          grep -Fxq "Archive B SHA-256: $archive_hash" "$src/acceptance.txt"
+          grep -Eq "^PASS: Featherfan [a-f0-9]{40} -> Featherfan $COMMIT;" "$src/acceptance.txt"
+          cp "$src/release.json" "$src/acceptance.txt" "$RUNNER_TEMP/macos-release/assets/"
+
+          tip=$(gh api "$api/git/ref/heads/trunk" --jq '.object.sha')
+          if [[ $tip != "$COMMIT" ]]; then
+            echo "::error::Trunk advanced to $tip before the release was created."
             exit 1
           fi
           notes=$(cat <<EOF
-          Native macOS arm64 bundle from [the successful macOS acceptance run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT).
+          Native macOS arm64 bundle from [this release run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT).
 
           [Versioned installer](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install-macos.sh)
 
@@ -181,7 +195,6 @@ jobs:
             -f tag_name="$TAG" -f target_commitish="$COMMIT" -f name="Featherfan $TAG" -f body="$notes" --jq '.id')
           [[ $id =~ ^[1-9][0-9]*$ ]]
           echo "Created draft $TAG (release ID $id)."
-          archive="featherfan-$COMMIT-darwin-arm64.tar.gz"
           cd "$RUNNER_TEMP/macos-release/assets"
           for file in install-macos.sh "$archive" "$archive.sha256" release.json acceptance.txt; do
             digest=$(/usr/bin/shasum -a 256 "$file")
