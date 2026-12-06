@@ -31,6 +31,16 @@ ff --version
 curl -fsSL https://github.com/Phoobobo/Featherfan/releases/latest/download/install-macos.sh | sh -s -- --update
 ```
 
+## 从已安装的入口更新
+
+```sh
+"$HOME/.local/share/featherfan-portable/bin/featherfan" update
+```
+
+自定义前缀请使用该前缀下的 `bin/featherfan`。无参数的 `update` 查询官方 GitHub 仓库的最新稳定 Release，从同一发行标签下载 macOS arm64 归档和对应的 `.sha256`。更新器先校验归档，再解包、自检并切换到新版。如果发行归档的源码提交与当前版本相同，命令直接成功返回，省去归档和校验文件的下载。若最新版本不是已安装源码提交的后继，在线更新不会降级或跨分支切换；确实需要切换时可显式提供归档和 SHA-256。`featherfan update --help` 可离线查看用法。
+
+公开发行的 `v0.1.0` 须先用上一节的官方脚本加 `--update`，升级到包含此命令的发行版。完成这一次升级后，就可直接使用已安装入口更新。
+
 ## 手动离线安装与更新
 
 在下载目录，把 `archive` 设为实际的 `.tar.gz` 文件名。先在官方记录核对提交和对应的 `.sha256` 文件，再运行：
@@ -60,7 +70,7 @@ ff="$prefix/bin/featherfan"
 "$ff" --release-info
 ```
 
-升级先核对 archive 摘要，解包并运行三个模块的入口自检，再原子切换 `current`；入口路径不变，旧版程序目录保留。此版升级显式、离线，不自动检查 trunk；按顺序运行安装或更新命令，不并行操作同一前缀。长驻服务在正常重启后才用新版。请预留解包、暂存及保留旧版所需磁盘空间。
+升级先核对 archive 摘要，解包并运行三个模块的入口自检，再原子切换 `current`。入口路径不变，旧版程序目录保留。请手动发起升级，按顺序在同一前缀安装或更新。长驻服务在正常重启后才用新版。请预留解包、暂存及保留旧版所需磁盘空间。
 
 **复用 profile 和工单：** 程序前缀与私有配置及状态分开。继续加载原 profile，不要重新 `configure`；保留同一个 `SUPERBOT_STATE`、串门配置和捎话配置/数据库路径。若未使用 profile，保留既有绝对配置、状态路径（以及原工作目录对相对路径的含义）。从旧 `setup` 切换是并行安装到新前缀，再改用该绝对入口，不是对旧前缀执行包更新。在正常停服与备份后重启并核对原工单，避免两个服务同时打开同一份状态。
 
