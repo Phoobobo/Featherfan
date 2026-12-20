@@ -21,8 +21,6 @@ from pathlib import Path
 from typing import TypeVar
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from .config import callback_origin, oauth_url
-
 from fastmcp.server.auth import OAuthProvider
 from mcp.server.auth.provider import (
     AccessToken,
@@ -39,6 +37,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .config import callback_origin, oauth_url
 
 _T = TypeVar("_T")
 
@@ -161,6 +161,12 @@ class PersonalOAuth(OAuthProvider):
                     grant_id TEXT NOT NULL REFERENCES oauth_grants(grant_id)
                         ON DELETE CASCADE
                 );
+                CREATE INDEX IF NOT EXISTS oauth_pending_expires ON oauth_pending(expires_at);
+                CREATE INDEX IF NOT EXISTS oauth_codes_expires ON oauth_codes(expires_at);
+                CREATE INDEX IF NOT EXISTS oauth_grants_refresh_expires
+                    ON oauth_grants(refresh_expires_at);
+                CREATE INDEX IF NOT EXISTS oauth_retired_refresh_grant
+                    ON oauth_retired_refresh(grant_id);
                 """
             )
 
@@ -173,6 +179,13 @@ class PersonalOAuth(OAuthProvider):
                 db.execute("DELETE FROM oauth_pending WHERE expires_at <= ?", (now,))
                 db.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", (now,))
                 db.execute("DELETE FROM oauth_grants WHERE refresh_expires_at <= ?", (now,))
+                return operation(db)
+
+        return await asyncio.to_thread(run)
+
+    async def _db_read(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+        def run() -> _T:
+            with closing(self._connect()) as db:
                 return operation(db)
 
         return await asyncio.to_thread(run)
@@ -385,7 +398,7 @@ class PersonalOAuth(OAuthProvider):
             ).fetchone()
             if row is None:
                 raise TokenError("invalid_grant", "Invalid or already used refresh token")
-            if not set(scopes).issubset(json.loads(row["scopes"])):
+            if not scopes or not set(scopes).issubset(json.loads(row["scopes"])):
                 raise TokenError("invalid_scope", "Cannot expand the granted scopes")
             db.execute("INSERT INTO oauth_retired_refresh VALUES (?, ?)", (digest, row["grant_id"]))
             return self._issue(db, scopes, grant_id=row["grant_id"])
@@ -394,9 +407,11 @@ class PersonalOAuth(OAuthProvider):
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         def load(db: sqlite3.Connection) -> AccessToken | None:
+            now = time.time()
             row = db.execute(
-                "SELECT * FROM oauth_grants WHERE access_hash=? AND access_expires_at>?",
-                (self._digest(token), time.time()),
+                "SELECT * FROM oauth_grants WHERE access_hash=? "
+                "AND access_expires_at>? AND refresh_expires_at>?",
+                (self._digest(token), now, now),
             ).fetchone()
             if row is None or row["resource"] != self.resource:
                 return None
@@ -412,7 +427,7 @@ class PersonalOAuth(OAuthProvider):
                 claims={"sub": row["subject"]},
             )
 
-        return await self._db(load)
+        return await self._db_read(load)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         digest = self._digest(token.token)
@@ -496,7 +511,7 @@ class PersonalOAuth(OAuthProvider):
 
     @staticmethod
     async def _consent_form(request: Request) -> dict[str, str]:
-        if request.headers.get("content-type", "").split(";")[0].strip() != (
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != (
             "application/x-www-form-urlencoded"
         ):
             raise ValueError("Expected URL-encoded form")
@@ -618,7 +633,8 @@ class PersonalOAuth(OAuthProvider):
             content_type = dict(scope.get("headers", [])).get(b"content-type", b"")
             if (
                 scope.get("method") != "POST"
-                or content_type.split(b";")[0] != b"application/x-www-form-urlencoded"
+                or content_type.split(b";")[0].strip().lower()
+                != b"application/x-www-form-urlencoded"
             ):
                 await endpoint(scope, receive, send)
                 return
@@ -634,7 +650,7 @@ class PersonalOAuth(OAuthProvider):
             if size <= 65536 and messages[-1]["type"] == "http.request":
                 body = b"".join(message.get("body", b"") for message in messages)
                 if "client_secret" not in parse_qs(body.decode("latin-1"), keep_blank_values=True):
-                    body += b"&client_secret="
+                    body += (b"&" if body else b"") + b"client_secret="
                     messages = [{"type": "http.request", "body": body, "more_body": False}]
                     scope = dict(scope)
                     scope["headers"] = [

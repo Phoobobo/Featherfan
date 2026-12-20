@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { sanitizedChildEnv } from '../child-env.js'
 import type { CapabilityProfile } from './contract.js'
 import { classifyLaunchKind } from './contract.js'
 import type { AdapterCall, AdapterResult, BacAdapter, SpawnFn, SpawnRequest } from './adapter.js'
@@ -68,6 +69,9 @@ export class RealBac implements BacAdapter {
     if (this.mode === 'dry-run') return { outcome: 'planned', argv: args, dryRun: true }
     if (!this.allowLive) throw new UserError('live-refused', 'live bac is off unless allowLive is set')
     const result = await this.spawnImpl({ bin: this.bin, args, shell: false })
+    if (result.spawnError) {
+      return { outcome: 'error', code: 'bac-spawn', message: `bac could not be started (${result.spawnError})`, argv: args }
+    }
     if (result.timedOut || result.code === null) return { outcome: 'unknown-timeout', argv: args }
     if (result.code !== 0) return { outcome: 'error', code: 'bac-exit', message: `bac exited ${result.code}`, argv: args }
     const body = parseJson(result.stdout)
@@ -135,27 +139,55 @@ export function bacWaitMs(args: readonly string[]): number {
   return args[0] === 'launch' ? BAC_LAUNCH_WAIT_MS : BAC_SHORT_WAIT_MS
 }
 
-function defaultSpawn(request: SpawnRequest): Promise<{ code: number | null; stdout: string; timedOut: boolean }> {
+const MAX_BAC_STDOUT_BYTES = 2 * 1024 * 1024
+
+function defaultSpawn(request: SpawnRequest): Promise<{ code: number | null; stdout: string; timedOut: boolean; spawnError?: string }> {
   return new Promise((resolve) => {
-    const child = spawn(request.bin, request.args, { shell: request.shell, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(request.bin, request.args, {
+      shell: request.shell,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: sanitizedChildEnv(),
+    })
     let stdout = ''
+    let stdoutBytes = 0
     let settled = false
-    const finish = (result: { code: number | null; stdout: string; timedOut: boolean }) => {
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (result: { code: number | null; stdout: string; timedOut: boolean; spawnError?: string }) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
       resolve(result)
     }
-    const timer = setTimeout(() => {
+    const terminate = () => {
       child.kill('SIGTERM')
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* already exited */
+        }
+      }, 2_000)
+      killTimer.unref()
+    }
+    const timer = setTimeout(() => {
+      terminate()
       finish({ code: null, stdout, timedOut: true })
     }, bacWaitMs(request.args))
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
+      stdoutBytes += Buffer.byteLength(chunk, 'utf8')
+      if (stdoutBytes > MAX_BAC_STDOUT_BYTES) {
+        terminate()
+        finish({ code: null, stdout: '', timedOut: false, spawnError: 'stdout-too-large' })
+        return
+      }
       stdout += chunk
     })
     child.stderr?.on('data', () => {})
-    child.on('error', () => finish({ code: null, stdout, timedOut: true }))
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      finish({ code: null, stdout, timedOut: false, spawnError: err.code ?? 'spawn-error' })
+    })
     child.on('close', (code) => finish({ code, stdout, timedOut: false }))
   })
 }

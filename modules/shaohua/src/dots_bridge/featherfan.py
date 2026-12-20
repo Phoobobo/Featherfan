@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,7 @@ CHILD_ENV = {
     "XDG_CONFIG_HOME",
 }
 CHUANMEN_TIMEOUT_SECONDS = 80
+MAX_CHUANMEN_RESPONSE = 1_048_576
 # Order dispatch and collection can each invoke the transport twice.
 COORDINATOR_TIMEOUT_SECONDS = 125
 MAX_COORDINATOR_RESPONSE = 1_048_576
@@ -91,10 +93,24 @@ class Chuanmen:
             raise ToolError("This Dot is not granted that action on the requested alias.")
         try:
             with anyio.fail_after(CHUANMEN_TIMEOUT_SECONDS):
-                process = await anyio.run_process(
-                    [self.executable, action, target, *arguments], env=self.env, check=False
-                )
-            data = json.loads(process.stdout)
+                async with await anyio.open_process(
+                    [self.executable, action, target, *arguments],
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                ) as process:
+                    stdout = bytearray()
+                    assert process.stdout is not None
+                    async for chunk in process.stdout:
+                        stdout.extend(chunk)
+                        if len(stdout) > MAX_CHUANMEN_RESPONSE:
+                            process.kill()
+                            raise ToolError("Chuanmen response is too large.")
+                    returncode = await process.wait()
+            data = json.loads(stdout)
+        except ToolError:
+            raise
         except TimeoutError:
             raise ToolError(
                 "Chuanmen timed out. Check pane status before repeating a send."
@@ -103,10 +119,10 @@ class Chuanmen:
             raise ToolError("Chuanmen did not return a valid response.") from None
         if not isinstance(data, dict):
             raise ToolError("Chuanmen did not return a valid response.")
-        if process.returncode or data.get("ok") is not True:
+        if returncode or data.get("ok") is not True:
             error = data.get("error")
             code = _error_code(error.get("code")) if isinstance(error, dict) else ""
-            raise ToolError(f"Chuanmen rejected the action (exit {process.returncode}{code}).")
+            raise ToolError(f"Chuanmen rejected the action (exit {returncode}{code}).")
         if (
             data.get("target") != target
             or data.get("backend") not in ("rex", "hc", "herdr")
@@ -148,6 +164,15 @@ class Zhangluo:
             raise ToolError("This Dot is not granted the requested Zhangluo target.")
 
     async def order(self, order_id: str, action: str | None = None, **body: Any) -> dict[str, Any]:
+        try:
+            with anyio.fail_after(COORDINATOR_TIMEOUT_SECONDS):
+                return await self._order(order_id, action, **body)
+        except TimeoutError:
+            raise ToolError(
+                "Zhangluo is unavailable. Refresh the order before repeating an action."
+            ) from None
+
+    async def _order(self, order_id: str, action: str | None = None, **body: Any) -> dict[str, Any]:
         if not re.fullmatch(ORDER_NAME, order_id):
             raise ToolError("Invalid Zhangluo order ID.")
         resource = f"/v1/orders/{order_id}"
@@ -160,23 +185,22 @@ class Zhangluo:
                 self.check_target(body["target"])
             # Check the current target before any transition. The coordinator
             # also checks its grant inside each operation.
-            await self.order(order_id)
+            await self._order(order_id)
             resource += f"/{action}"
         try:
-            with anyio.fail_after(COORDINATOR_TIMEOUT_SECONDS):
-                async with coordinator_client(self.origin, self.token) as client:
-                    async with client.stream(
-                        "GET" if action is None else "POST",
-                        resource,
-                        **({} if action is None else {"json": body}),
-                    ) as response:
-                        status = response.status_code
-                        payload = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            payload.extend(chunk)
-                            if len(payload) > MAX_COORDINATOR_RESPONSE:
-                                raise ToolError("Zhangluo response is too large.")
-        except (httpx.HTTPError, TimeoutError):
+            async with coordinator_client(self.origin, self.token) as client:
+                async with client.stream(
+                    "GET" if action is None else "POST",
+                    resource,
+                    **({} if action is None else {"json": body}),
+                ) as response:
+                    status = response.status_code
+                    payload = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        payload.extend(chunk)
+                        if len(payload) > MAX_COORDINATOR_RESPONSE:
+                            raise ToolError("Zhangluo response is too large.")
+        except httpx.HTTPError:
             raise ToolError(
                 "Zhangluo is unavailable. Refresh the order before repeating an action."
             ) from None

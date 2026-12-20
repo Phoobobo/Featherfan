@@ -72,8 +72,11 @@ def parser():
 def module_program(name):
     checkout = Path(__file__).resolve().parents[2]
     adjacent = checkout / "bin" / name
-    if (checkout / "modules").is_dir() and adjacent.is_file():
+    if (checkout / "modules").is_dir() and adjacent.is_file() and os.access(adjacent, os.X_OK):
         return str(adjacent)
+    sibling = Path(sys.executable).resolve().parent / name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
     return shutil.which(name)
 
 
@@ -82,7 +85,12 @@ def request(action, args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
         raise ValueError("invalid order id")
     url = urlsplit(os.environ.get("FEATHERFAN_ZHANGLUO_URL", "http://127.0.0.1:47231"))
+    try:
+        port = url.port
+    except ValueError:
+        raise ValueError("FEATHERFAN_ZHANGLUO_URL must have a valid port between 1 and 65535") from None
     if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}
+            or (port is not None and not 1 <= port <= 65535)
             or url.username is not None or url.password is not None
             or url.path not in ("", "/") or url.query or url.fragment):
         raise ValueError("FEATHERFAN_ZHANGLUO_URL must be a numeric HTTP loopback origin")
@@ -106,12 +114,18 @@ def request(action, args):
     token = os.environ.get("SUPERBOT_TOKEN")
     if token:
         headers["Authorization"] = "Bearer " + token
-    connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=60)
+    connection = http.client.HTTPConnection(url.hostname, 80 if port is None else port, timeout=120)
     try:
         method = "GET" if action == "show" else "POST"
         connection.request(method, path, None if method == "GET" else json.dumps(payload), headers)
         response = connection.getresponse()
-        body = json.loads(response.read())
+        raw = response.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError(f"coordinator response exceeds 4 MiB (HTTP {response.status})")
+        try:
+            body = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"coordinator returned a non-JSON response (HTTP {response.status})") from exc
         if not isinstance(body, dict):
             raise ValueError("coordinator returned an invalid response")
         print(json.dumps(body, ensure_ascii=False, indent=2))

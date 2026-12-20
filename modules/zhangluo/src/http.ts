@@ -1,10 +1,28 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Runtime } from './runtime.js'
 import { UserError } from './core/errors.js'
-import type { PreferencePatch, Role, WorkflowKind } from './core/model.js'
+import { ROLES, type PreferencePatch, type Role, type WorkflowKind } from './core/model.js'
 import { isWorkflowKind } from './workflow/protocol.js'
 import { parseSnapshot } from './takeover/snapshot.js'
 import type { OrderActor } from './orders/service.js'
+
+function tokenDigest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest()
+}
+
+function bearerMatches(authHeader: string | undefined, expected: string | undefined): boolean {
+  if (!authHeader || !expected) return false
+  return timingSafeEqual(tokenDigest(authHeader), tokenDigest(`Bearer ${expected}`))
+}
+
+function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    throw new UserError('bad-uri', '请求路径编码无效')
+  }
+}
 
 interface HttpOptions {
   operatorToken?: string
@@ -12,14 +30,21 @@ interface HttpOptions {
 }
 
 export async function startHttp(runtime: Runtime, port: number, options: HttpOptions = {}): Promise<{ port: number; url: string; close: () => Promise<void> }> {
-  const token = options.operatorToken ?? process.env.SUPERBOT_TOKEN
-  const bridgeToken = options.bridgeToken ?? process.env.FEATHERFAN_BRIDGE_TOKEN
-  if (token && token === bridgeToken) {
+  const token = options.operatorToken !== undefined ? options.operatorToken : process.env.SUPERBOT_TOKEN
+  const bridgeToken = options.bridgeToken !== undefined ? options.bridgeToken : process.env.FEATHERFAN_BRIDGE_TOKEN
+  if (token !== undefined && !token.trim()) {
+    throw new UserError('invalid-token', 'SUPERBOT_TOKEN must be non-empty when configured')
+  }
+  if (bridgeToken !== undefined && !bridgeToken.trim()) {
+    throw new UserError('invalid-token', 'FEATHERFAN_BRIDGE_TOKEN must be non-empty when configured')
+  }
+  if (token && bridgeToken && timingSafeEqual(tokenDigest(token), tokenDigest(bridgeToken))) {
     throw new UserError('credential-overlap', 'Configure separate operator and bridge tokens')
   }
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const method = req.method ?? 'GET'
       const orderRoute = url.pathname === '/v1/orders' || url.pathname.startsWith('/v1/orders/')
       if (orderRoute) {
         const actor = orderActor(req, token, bridgeToken)
@@ -27,37 +52,49 @@ export async function startHttp(runtime: Runtime, port: number, options: HttpOpt
           send(res, 401, { error: { code: 'unauthorized', message: 'Order API requires an authorized operator or bridge' } })
           return
         }
-        if (req.method === 'POST' && req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        if (method === 'POST' && req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
           send(res, 415, { error: { code: 'json-required', message: 'Send order changes as application/json' } })
           return
         }
-        const body = await readBody(req)
+        const body = method === 'GET' ? {} : await readBody(req)
         if ('actor' in body || 'owner' in body) {
           throw new UserError('actor-mismatch', 'Order identity is assigned by the server')
         }
-        const result = await routeOrder(runtime, req.method ?? 'GET', url.pathname, body, actor)
+        const result = await routeOrder(runtime, method, url.pathname, body, actor)
         send(res, result.status, result.body)
         return
       }
       const auth = req.headers.authorization
-      if (req.headers['x-superbot-actor'] === 'dot'
-        || (bridgeToken && auth === `Bearer ${bridgeToken}`)
-        || (token && auth !== `Bearer ${token}`)) {
+      const actorHeader = req.headers['x-superbot-actor']
+      const isDotHeader = typeof actorHeader === 'string' && actorHeader.split(',').some((item) => item.trim() === 'dot')
+      if (isDotHeader
+        || bearerMatches(auth, bridgeToken)
+        || (token && !bearerMatches(auth, token))) {
         send(res, 401, { error: { code: 'unauthorized', message: '需要 Bearer 令牌' } })
         return
       }
-      const body = await readBody(req)
+      if (method === 'POST' && req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        send(res, 415, { error: { code: 'json-required', message: '请求需要 application/json' } })
+        return
+      }
+      const body = method === 'GET' ? {} : await readBody(req)
       const actor = actorFrom(req)
       if (typeof body.actor === 'string' && body.actor !== actor) {
         throw new UserError('actor-mismatch', '请求体里的 actor 和调用身份不一致')
       }
-      const result = await route(runtime, req.method ?? 'GET', url.pathname, body, actor)
+      const result = await route(runtime, method, url.pathname, body, actor)
       send(res, result.status, result.body)
     } catch (error) {
-      if (error instanceof UserError) send(res, error.code === 'order-not-found' ? 404 : 400, { error: { code: error.code, message: error.message } })
-      else send(res, 500, { error: { code: 'internal', message: error instanceof Error ? error.message : 'error' } })
+      if (error instanceof UserError) {
+        const status = error.code === 'order-not-found' ? 404 : error.code === 'body-too-large' ? 413 : 400
+        send(res, status, { error: { code: error.code, message: error.message } })
+      } else {
+        send(res, 500, { error: { code: 'internal', message: 'internal server error' } })
+      }
     }
   })
+  server.headersTimeout = 15_000
+  server.requestTimeout = 210_000
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(port, '127.0.0.1', () => {
@@ -65,7 +102,10 @@ export async function startHttp(runtime: Runtime, port: number, options: HttpOpt
       resolve()
     })
   })
-  const close = () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+  const close = () => new Promise<void>((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()))
+    server.closeIdleConnections()
+  })
   const address = server.address()
   const actual = typeof address === 'object' && address ? address.port : port
   return {
@@ -78,10 +118,10 @@ export async function startHttp(runtime: Runtime, port: number, options: HttpOpt
 function orderActor(req: IncomingMessage, token?: string, bridgeToken?: string): OrderActor | undefined {
   const actor = req.headers['x-superbot-actor']
   const auth = req.headers.authorization
-  if (actor === 'dot') return bridgeToken && auth === `Bearer ${bridgeToken}` ? 'dot' : undefined
+  if (actor === 'dot') return bearerMatches(auth, bridgeToken) ? 'dot' : undefined
   if (actor !== undefined && actor !== 'operator') return undefined
-  if (auth && bridgeToken && auth === `Bearer ${bridgeToken}`) return undefined
-  return !token || auth === `Bearer ${token}` ? 'operator' : undefined
+  if (bearerMatches(auth, bridgeToken)) return undefined
+  return !token || bearerMatches(auth, token) ? 'operator' : undefined
 }
 
 async function routeOrder(
@@ -183,13 +223,13 @@ async function route(
   }
   if (method === 'POST' && pathname === '/v1/resume') return { status: 200, body: { opened: await runtime.resume() } }
   const ticket = pathname.match(/^\/v1\/tickets\/([^/]+)$/)
-  if (ticket && method === 'GET') return { status: 200, body: runtime.view(decodeURIComponent(ticket[1] ?? '')) }
+  if (ticket && method === 'GET') return { status: 200, body: runtime.view(safeDecode(ticket[1] ?? '')) }
   const cancel = pathname.match(/^\/v1\/tickets\/([^/]+)\/cancel$/)
   if (cancel && method === 'POST') {
-    return { status: 200, body: await runtime.cancel(decodeURIComponent(cancel[1] ?? ''), String(body.reason ?? 'cancelled')) }
+    return { status: 200, body: await runtime.cancel(safeDecode(cancel[1] ?? ''), String(body.reason ?? 'cancelled')) }
   }
   const ack = pathname.match(/^\/v1\/inbox\/([^/]+)\/ack$/)
-  if (ack && method === 'POST') return { status: 200, body: runtime.ack(decodeURIComponent(ack[1] ?? '')) }
+  if (ack && method === 'POST') return { status: 200, body: runtime.ack(safeDecode(ack[1] ?? '')) }
   return { status: 404, body: { error: { code: 'not-found', message: pathname } } }
 }
 
@@ -206,7 +246,13 @@ function workflowOf(value: unknown): WorkflowKind | undefined {
 
 function phasesOf(value: unknown): Role[] {
   if (!Array.isArray(value) || value.length === 0) return ['design', 'execute', 'verify']
-  return value.map(String) as Role[]
+  const roles = value.map(String)
+  for (const role of roles) {
+    if (!(ROLES as readonly string[]).includes(role)) {
+      throw new UserError('bad-phase', `未知阶段 ${role}`)
+    }
+  }
+  return roles as Role[]
 }
 
 function stringList(value: unknown): string[] {

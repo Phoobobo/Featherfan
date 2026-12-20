@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from anyio import CancelScope
+from anyio import CancelScope, ClosedResourceError
 from starlette.applications import Starlette
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse, StreamingResponse
@@ -380,6 +380,8 @@ def create_openai_connector(
             try:
                 while not task.done():
                     await asyncio.wait({task}, timeout=0.5)
+                    if task.done():
+                        break
                     if await request.is_disconnected():
                         return JSONResponse({}, status_code=499)
                 result = await task
@@ -701,7 +703,7 @@ def create_openai_connector(
                         ):
                             event["stream_id"] = failed_stream
                     await send_event(event)
-        except (WebSocketDisconnect, OSError):
+        except (WebSocketDisconnect, OSError, RuntimeError, ClosedResourceError):
             pass
         finally:
             tasks = [worker_task]

@@ -249,7 +249,12 @@ elif name == "herdr":
                                 ["--source", "recent-unwrapped", "--lines", "80"])
         print(capture())
         raise SystemExit(0)
-    elif args[1] in {"send-text", "send-keys"}:
+    elif args[1] == "send-text":
+        assert len(args) == 5 and args[3] == "--"
+        with open(os.environ["STUB_WRITES"], "a") as file:
+            print(json.dumps([name, pane, args[4]]), file=file)
+        val = {"result": {}}
+    elif args[1] == "send-keys":
         with open(os.environ["STUB_WRITES"], "a") as file:
             print(json.dumps([name, pane, args[3]]), file=file)
         val = {"result": {}}
@@ -638,6 +643,35 @@ class ChuanmenTest(unittest.TestCase):
             self.call("targets", code=1)["error"]["code"], "invalid_config"
         )
         self.assertTrue(self.call("help")["ok"])
+
+    def test_herdr_rejects_coresident_shell_and_passes_hyphen_prompt(self) -> None:
+        pane = self.target("herdr")
+        self.call("send", "writer", "-Summarize this change.")
+        self.assertEqual(
+            self.sent(),
+            [["herdr", pane, "-Summarize this change."], ["herdr", pane, "enter"]],
+        )
+        self.writes.unlink()
+        self.env["STUB_MODE"] = "shell"
+        refusal = self.call("send", "writer", "Please review.", code=1)
+        self.assertEqual(refusal["error"]["code"], "agent_mismatch")
+        self.assertFalse(self.writes.exists())
+
+    def test_grok_on_hc_respects_editor_and_dialog_guards(self) -> None:
+        self.target("hc", "grok")
+        self.env.update(STUB_MODE="grok_human_draft", STUB_GROK_STYLE="prefix_hidden")
+        self.assertFalse(self.call("status", "writer")["ready"])
+        refusal = self.call("send", "writer", "Please review", code=1)
+        self.assertEqual(refusal["error"]["code"], "target_not_ready")
+        self.assertFalse(self.writes.exists())
+
+    def test_wrapped_pattern_preserves_character_classes(self) -> None:
+        sys.path.insert(0, str(MODULE / "src"))
+        from chuanmen.bac.peer import GROK_DIALOG_CONTROLS
+
+        self.assertIsNotNone(GROK_DIALOG_CONTROLS.search("enter: submit"))
+        self.assertIsNone(GROK_DIALOG_CONTROLS.search("enter:+++submit"))
+        self.assertIsNone(GROK_DIALOG_CONTROLS.search("enter:\nsubmit"))
 
 
 if __name__ == "__main__":

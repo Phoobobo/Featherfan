@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { sanitizedChildEnv } from '../child-env.js'
 import type { QuotaValue } from '../core/model.js'
 import type { RawObservation } from '../observe.js'
 
@@ -48,18 +49,62 @@ export async function readCodexRateLimits(io: CodexIo, nowIso: string): Promise<
   }
 }
 
-export function spawnCodexAppServer(bin = 'codex'): CodexIo & { done: Promise<void> } {
-  const child = spawn(bin, ['app-server'], { shell: false, stdio: ['pipe', 'pipe', 'ignore'] })
+export function spawnCodexAppServer(bin = 'codex', timeoutMs = 10_000): CodexIo & { done: Promise<void> } {
+  const child = spawn(bin, ['app-server'], {
+    shell: false,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: sanitizedChildEnv(),
+  })
   let buffer = ''
+  let closed = false
   const queue: string[] = []
   let waiter: ((line: string | undefined) => void) | undefined
+  let killTimer: ReturnType<typeof setTimeout> | undefined
+  const wakeClosed = () => {
+    closed = true
+    if (waiter) {
+      const resume = waiter
+      waiter = undefined
+      resume(undefined)
+    }
+  }
   const push = (line: string) => {
+    if (closed) return
     if (waiter) {
       const resume = waiter
       waiter = undefined
       resume(line)
     } else queue.push(line)
   }
+  const stop = () => {
+    wakeClosed()
+    clearTimeout(timeout)
+    try {
+      child.stdin.end()
+    } catch {
+      /* ignore */
+    }
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      /* ignore */
+    }
+    if (!killTimer) {
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* already exited */
+        }
+      }, 2_000)
+      killTimer.unref()
+    }
+  }
+  const timeout = setTimeout(stop, timeoutMs)
+  timeout.unref()
+  child.stdin.on('error', () => {
+    wakeClosed()
+  })
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk: string) => {
     buffer += chunk
@@ -68,23 +113,30 @@ export function spawnCodexAppServer(bin = 'codex'): CodexIo & { done: Promise<vo
     for (const part of parts) if (part.trim()) push(part)
   })
   const done = new Promise<void>((resolve) => {
-    child.on('close', () => resolve())
-    child.on('error', () => resolve())
+    const onEnd = () => {
+      clearTimeout(timeout)
+      if (killTimer) clearTimeout(killTimer)
+      wakeClosed()
+      resolve()
+    }
+    child.on('close', onEnd)
+    child.on('error', onEnd)
   })
   return {
     send(line: string) {
+      if (closed || child.stdin.destroyed) return
       child.stdin.write(`${line}\n`)
     },
     next() {
       const queued = queue.shift()
       if (queued !== undefined) return Promise.resolve(queued)
+      if (closed) return Promise.resolve(undefined)
       return new Promise((resolve) => {
         waiter = resolve
       })
     },
     close() {
-      child.stdin.end()
-      child.kill('SIGTERM')
+      stop()
     },
     done,
   }

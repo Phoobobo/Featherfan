@@ -55,7 +55,7 @@ def _parser(prog: str = "dots-bridge") -> argparse.ArgumentParser:
 
     init = command("init", "Create a private configuration with generated keys")
     init.add_argument("--public-url", required=True, help="Public HTTPS origin, without /mcp")
-    init.add_argument("--port", type=int, default=8765, help="Local listening port")
+    init.add_argument("--port", type=_port, default=8765, help="Local listening port")
     init.add_argument("--redirect-uri", help="Exact OAuth callback from the Dot registration")
     command("serve", "Run the bridge HTTP and MCP server")
     connector = command("connector", "Run a client-side protocol connector", remote=True)

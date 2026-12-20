@@ -220,13 +220,14 @@ class WebSocketPushSession:
             self._acknowledged.set()
 
     async def _advance(self, sequence: int) -> None:
-        assert self._registry_key is not None
+        if self._registry_key is None:
+            raise BridgeError("invalid_state", "Push consumer is not registered.", 500)
         cursor = _cursor(
             await self._client.acknowledge_received(
                 self._registry_key, sequence, channel=self._channel
             )
         )
-        if cursor != sequence:
+        if cursor < sequence:
             raise BridgeError(
                 "invalid_response", "Bridge returned an unexpected push consumer cursor.", 502
             )

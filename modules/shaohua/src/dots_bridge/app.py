@@ -1,5 +1,6 @@
 """ASGI composition: FastMCP owns MCP/OAuth; Starlette adds the application API."""
 
+import asyncio
 import json
 import os
 import secrets
@@ -9,7 +10,6 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
@@ -23,28 +23,63 @@ from .mcp import create_mcp
 from .models import MessageInput, ReceivedAcknowledgement, ReceivedQuery
 
 MAX_REQUEST_BYTES = 300 * 1024
+BODY_READ_TIMEOUT_SECONDS = 15
+
+
+def _valid_host(raw_host: str, allowed_hosts: set[str]) -> bool:
+    if not raw_host or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw_host):
+        return False
+    try:
+        parsed = urlsplit(f"//{raw_host}")
+        _ = parsed.port
+    except ValueError:
+        return False
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    return parsed.hostname.lower() in allowed_hosts
 
 
 class RequestGuard:
-    """Bound all request bodies and reject cross-origin application API requests."""
+    """Validate Host, bound all request bodies, and reject cross-origin API requests."""
 
-    def __init__(self, app, *, allowed_origins: set[str]):
+    def __init__(self, app, *, allowed_origins: set[str], allowed_hosts: set[str]):
         self.app = app
         self.allowed_origins = allowed_origins
+        self.allowed_hosts = {host.lower() for host in allowed_hosts if host}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = dict(scope["headers"])
-        origin = headers.get(b"origin", b"").decode("latin-1")
-        if scope["path"].startswith("/api/") and origin and origin not in self.allowed_origins:
-            await JSONResponse({"code": "origin_rejected", "message": "Origin not allowed."}, 403)(
-                scope, receive, send
-            )
+        raw_headers = scope["headers"]
+        host_values = [v.decode("latin-1") for k, v in raw_headers if k == b"host"]
+        if len(host_values) != 1 or not _valid_host(host_values[0], self.allowed_hosts):
+            await JSONResponse(
+                {"code": "invalid_host", "message": "Invalid host header."}, 400
+            )(scope, receive, send)
+            return
+        origin_values = [v.decode("latin-1") for k, v in raw_headers if k == b"origin"]
+        if scope["path"].startswith("/api/") and origin_values:
+            if len(origin_values) != 1 or origin_values[0] not in self.allowed_origins:
+                await JSONResponse(
+                    {"code": "origin_rejected", "message": "Origin not allowed."}, 403
+                )(scope, receive, send)
+                return
+        length_values = [v for k, v in raw_headers if k == b"content-length"]
+        if len(length_values) > 1 and len(set(length_values)) > 1:
+            await JSONResponse(
+                {"code": "invalid_request", "message": "Conflicting Content-Length headers."}, 400
+            )(scope, receive, send)
             return
         try:
-            declared_length = int(headers.get(b"content-length", b"0"))
+            declared_length = int(length_values[0]) if length_values else 0
         except ValueError:
             declared_length = MAX_REQUEST_BYTES + 1
         if declared_length > MAX_REQUEST_BYTES or declared_length < 0:
@@ -55,18 +90,25 @@ class RequestGuard:
         # Read before routing so chunked requests cannot bypass the body cap or
         # make a protocol handler partially mutate state before an overflow.
         body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body.extend(message.get("body", b""))
-            if len(body) > MAX_REQUEST_BYTES:
-                await JSONResponse(
-                    {"code": "body_too_large", "message": "Request body is too large."}, 413
-                )(scope, receive, send)
-                return
-            if not message.get("more_body", False):
-                break
+        try:
+            async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    body.extend(message.get("body", b""))
+                    if len(body) > MAX_REQUEST_BYTES:
+                        await JSONResponse(
+                            {"code": "body_too_large", "message": "Request body is too large."}, 413
+                        )(scope, receive, send)
+                        return
+                    if not message.get("more_body", False):
+                        break
+        except TimeoutError:
+            await JSONResponse(
+                {"code": "request_timeout", "message": "Timed out reading request body."}, 408
+            )(scope, receive, send)
+            return
         consumed = False
 
         async def replay():
@@ -78,11 +120,13 @@ class RequestGuard:
 
         async def secured_send(message):
             if message["type"] == "http.response.start":
-                message["headers"] = [
-                    *message.get("headers", []),
-                    (b"cache-control", b"no-store"),
-                    (b"x-content-type-options", b"nosniff"),
-                ]
+                existing = list(message.get("headers", []))
+                present = {key.lower() for key, _ in existing}
+                if b"cache-control" not in present:
+                    existing.append((b"cache-control", b"no-store"))
+                if b"x-content-type-options" not in present:
+                    existing.append((b"x-content-type-options", b"nosniff"))
+                message = {**message, "headers": existing}
             await send(message)
 
         await self.app(scope, replay, secured_send)
@@ -164,7 +208,10 @@ def create_app(
         return JSONResponse(await bridge.submit(message), status_code=202)
 
     async def parse_json(request: Request):
-        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        if (
+            request.headers.get("content-type", "").split(";")[0].strip().lower()
+            != "application/json"
+        ):
             raise BridgeError("invalid_content_type", "Expected application/json.", 415)
         try:
             return json.loads(await request.body(), parse_constant=lambda value: _invalid_json())
@@ -285,8 +332,11 @@ def create_app(
         lifespan=lifespan,
         exception_handlers={BridgeError: bridge_error},
         middleware=[
-            Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),
-            Middleware(RequestGuard, allowed_origins={settings.public_base_url, *local_origins}),
+            Middleware(
+                RequestGuard,
+                allowed_origins={settings.public_base_url, *local_origins},
+                allowed_hosts=set(allowed_hosts),
+            ),
         ],
     )
     app.state.bridge = bridge

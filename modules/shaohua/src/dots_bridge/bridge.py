@@ -255,7 +255,7 @@ class DotsBridge:
                 ) from None
             verified_at = now
         destination = {"url": delivery["url"], "secret": secret}
-        if old.get("secret") and old["secret"] != secret:
+        if old.get("secret") and not secrets.compare_digest(old["secret"], secret):
             destination.update(old_secret=old["secret"], old_secret_until=now + 300)
         elif old.get("old_secret_until", 0) > now:
             destination.update(
@@ -503,7 +503,12 @@ class DotsBridge:
         sub = await self.store.subscription(row["subscription_id"])
         if not sub or sub["expires_at"] <= time.time():
             await self.store.delivery_result(
-                row["request_id"], "cancelled", None, "subscription_inactive", time.time()
+                row["request_id"],
+                "cancelled",
+                None,
+                "subscription_inactive",
+                time.time(),
+                row["attempts"],
             )
             return True
         destination = self.store.destination(sub)
@@ -526,7 +531,12 @@ class DotsBridge:
             status_code = response.status_code
             if response.is_success:
                 await self.store.delivery_result(
-                    row["request_id"], "accepted", status_code, None, time.time()
+                    row["request_id"],
+                    "accepted",
+                    status_code,
+                    None,
+                    time.time(),
+                    row["attempts"],
                 )
                 return True
             transient = status_code in {408, 425, 429} or status_code >= 500
@@ -553,6 +563,7 @@ class DotsBridge:
             status_code,
             error,
             time.time() + delay,
+            row["attempts"],
         )
         if status_code == 410:
             await self.store.delete_subscription(sub["id"], self.owner_user_id)

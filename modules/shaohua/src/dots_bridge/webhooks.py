@@ -120,32 +120,41 @@ async def post_webhook(url: str, body: bytes, headers: dict[str, str]) -> httpx.
             for ip in ips
         ):
             raise ValueError("Callback must resolve only to public addresses")
-        target = original.copy_with(host=ips[0])
-        async with httpx.AsyncClient(
-            timeout=DELIVERY_TIMEOUT, follow_redirects=False, trust_env=False
-        ) as client:
-            async with client.stream(
-                "POST",
-                target,
-                content=body,
-                headers={**headers, "Host": original.netloc.decode("ascii")},
-                extensions={"sni_hostname": hostname},
-            ) as response:
-                content = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=MAX_RESPONSE_BYTES + 1):
-                    content.extend(chunk)
-                    if len(content) > MAX_RESPONSE_BYTES:
-                        raise ValueError("Callback response exceeds 16 KiB")
-                # aiter_bytes has already decoded content encodings. Preserve
-                # Retry-After and other headers without decoding the body twice.
-                response_headers = {
-                    key: value
-                    for key, value in response.headers.items()
-                    if key.lower() not in ("content-encoding", "content-length")
-                }
-                return httpx.Response(
-                    response.status_code,
-                    content=bytes(content),
-                    headers=response_headers,
-                    request=response.request,
-                )
+        last_error: Exception | None = None
+        for ip in ips:
+            target = original.copy_with(host=ip)
+            try:
+                async with httpx.AsyncClient(
+                    timeout=DELIVERY_TIMEOUT, follow_redirects=False, trust_env=False
+                ) as client:
+                    async with client.stream(
+                        "POST",
+                        target,
+                        content=body,
+                        headers={**headers, "Host": original.netloc.decode("ascii")},
+                        extensions={"sni_hostname": hostname},
+                    ) as response:
+                        content = bytearray()
+                        async for chunk in response.aiter_bytes(
+                            chunk_size=MAX_RESPONSE_BYTES + 1
+                        ):
+                            content.extend(chunk)
+                            if len(content) > MAX_RESPONSE_BYTES:
+                                raise ValueError("Callback response exceeds 16 KiB")
+                        # aiter_bytes has already decoded content encodings. Preserve
+                        # Retry-After and other headers without decoding the body twice.
+                        response_headers = {
+                            key: value
+                            for key, value in response.headers.items()
+                            if key.lower() not in ("content-encoding", "content-length")
+                        }
+                        return httpx.Response(
+                            response.status_code,
+                            content=bytes(content),
+                            headers=response_headers,
+                            request=response.request,
+                        )
+            except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error

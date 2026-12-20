@@ -185,6 +185,7 @@ fi
     cd "$release/modules/zhangluo"
     npm_run ci --ignore-scripts --include=dev --no-audit --no-fund
     npm_run run --ignore-scripts build
+    rm -rf "$release/modules/zhangluo/node_modules"
 )
 
 launcher=$(mktemp "$release/.run.XXXXXXXX")

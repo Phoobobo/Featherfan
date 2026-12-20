@@ -20,7 +20,8 @@ def rex(*args):
     binary = shutil.which(os.environ.get("REX_BIN_PATH") or "rex")
     if not binary:
         raise ValueError("Rex CLI is not installed")
-    return subprocess.run([binary, "--autostart=false", *args], encoding="utf-8", capture_output=True,
+    return subprocess.run([binary, "--autostart=false", *args], stdin=subprocess.DEVNULL,
+                          encoding="utf-8", capture_output=True,
                           errors="replace", timeout=15, check=True).stdout
 
 
@@ -61,7 +62,7 @@ def choose_pane(session, window):
     return pane
 
 
-def create_pane(session, window, anchor, directory, agent):
+def validate_create_pane(session, window, anchor, directory, agent):
     scoped = scope(session, window)
     if not BLOCK.fullmatch(anchor or ""):
         raise ValueError("--create-pane requires an exact --anchor block ID")
@@ -72,6 +73,11 @@ def create_pane(session, window, anchor, directory, agent):
     agent_bin = shutil.which(agent)
     if not agent_bin:
         raise ValueError(f"{agent} is not installed or not on PATH")
+    return scoped, agent_bin
+
+
+def create_pane(session, window, anchor, directory, agent):
+    scoped, agent_bin = validate_create_pane(session, window, anchor, directory, agent)
     before = set(list_panes(session, window))
     if anchor not in before:
         raise ValueError("anchor is not in the authorized window")

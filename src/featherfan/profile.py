@@ -24,7 +24,10 @@ def create_profile(options, module_program):
         from . import pane_setup
         if options.backend != "rex":
             raise ValueError("interactive selection and creation currently require --backend rex")
-        pane_setup.scope(options.session, options.window)
+        if options.create_pane:
+            pane_setup.validate_create_pane(options.session, options.window, options.anchor, options.cwd, options.agent)
+        else:
+            pane_setup.scope(options.session, options.window)
     elif options.window is not None:
         raise ValueError("--window requires --choose-pane or --create-pane")
     if not options.create_pane and (options.anchor is not None or options.cwd is not None):
@@ -42,9 +45,16 @@ def create_profile(options, module_program):
     if options.dots_port is not None and not options.dots_origin:
         raise ValueError("--dots-port requires --dots-origin and --dots-callback")
     if options.dots_origin:
-        for url in (options.dots_origin, options.dots_callback):
+        for is_origin, url in ((True, options.dots_origin), (False, options.dots_callback)):
             parsed = urlsplit(url)
-            if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+            try:
+                parsed_port = parsed.port
+            except ValueError:
+                raise ValueError("use the HTTPS origin and exact HTTPS registration callback") from None
+            if (parsed.scheme != "https" or not parsed.hostname
+                    or (parsed_port is not None and not 1 <= parsed_port <= 65535)
+                    or parsed.username is not None or parsed.password is not None or parsed.fragment
+                    or (is_origin and (parsed.path not in ("", "/") or parsed.query))):
                 raise ValueError("use the HTTPS origin and exact HTTPS registration callback")
         if not 1 <= dots_port <= 65535 or options.port == dots_port:
             raise ValueError("choose a valid Shaohua port separate from the coordinator port")
@@ -64,7 +74,8 @@ def create_profile(options, module_program):
         panes = stage / "panes.json"
         panes.write_text(json.dumps({"targets": {options.target: target}}, indent=2) + "\n", encoding="utf-8")
         panes.chmod(0o600)
-        check = subprocess.run([chuanmen, "targets"], env={**os.environ, "FEATHERFAN_PANES": str(panes)}, capture_output=True, timeout=30)
+        check = subprocess.run([chuanmen, "targets"], env={**os.environ, "FEATHERFAN_PANES": str(panes)},
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         if check.returncode:
             raise ValueError("invalid pane configuration; check the backend, alias, agent and exact pane/session IDs")
         operator = {"FEATHERFAN_ZHANGLUO_URL": endpoint, "SUPERBOT_TOKEN": secrets.token_urlsafe(32)}
@@ -79,9 +90,11 @@ def create_profile(options, module_program):
                       unset=("SUPERBOT_TOKEN", "DOTS_BRIDGE_NO_AUTH", "FEATHERFAN_CHUANMEN_ACCESS",
                              "FEATHERFAN_CHUANMEN_BIN", "DOTS_BRIDGE_OWNER_KEY", "DOTS_BRIDGE_API_KEY",
                              "DOTS_BRIDGE_STORAGE_KEY"))
+            init_env = {k: v for k, v in os.environ.items() if not k.startswith("DOTS_BRIDGE_")}
             init = subprocess.run([shaohua, "--config", str(stage / "bridge.toml"), "init",
                                    "--public-url", options.dots_origin, "--redirect-uri", options.dots_callback,
                                    "--port", str(dots_port)],
+                                  env=init_env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
             if init.returncode:
                 raise ValueError("could not initialize Shaohua; check the HTTPS origin and registration callback")

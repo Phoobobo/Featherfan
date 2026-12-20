@@ -10,18 +10,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bac.peer import (
-    AGENT_IDENTITIES,
     HC_ID_RE,
-    GrokEditor,
+    SHELLS,
     PeerError,
     backend_command,
+    check_interactive_prompt,
     dialog_visible,
     grok_editor,
+    hc_reply,
+    interactive_readiness,
     json_object,
     line_count,
     matches_app,
     matches_process,
-    readiness,
+    process_basename,
     run_backend,
     state_word,
     tail_lines,
@@ -187,7 +189,8 @@ def rex_identity(target: Target) -> tuple[dict, str, bool]:
     owner = root.get("owner")
     reported = (
         isinstance(owner, dict)
-        and owner.get("pid") == foreground.get("pid")
+        and type(owner.get("pid")) is int
+        and owner["pid"] == foreground.get("pid")
         and matches_app(root.get("effective_app") or root.get("app"), target.agent)
     )
     if not matches_process(foreground, target.agent, reported=reported):
@@ -199,7 +202,8 @@ def rex_identity(target: Target) -> tuple[dict, str, bool]:
         record.get("id")
         and matches_app(record.get("effective_app") or record.get("app"), target.agent)
         and isinstance(record.get("owner"), dict)
-        and record["owner"].get("pid") == foreground.get("pid")
+        and type(record["owner"].get("pid")) is int
+        and record["owner"]["pid"] == foreground.get("pid")
         and record.get("state") == "blocked"
         for record in records
     ):
@@ -237,7 +241,7 @@ def rex_grok_screen(target: Target) -> tuple[str, dict]:
     # another physical row. Plain capture removes blank rows at the end.
     if capture.endswith("\n") and not capture.endswith("\r\n"):
         capture = capture[:-1]
-    physical = capture.split("\r\n")
+    physical = capture.rsplit("\r\n", rows)
     screen = [REX_VT_STYLES.sub("", row) for row in physical[-rows:]]
     if (
         len(physical) < rows
@@ -261,30 +265,22 @@ def rex_write(target: Target, text: str) -> None:
         )
 
 
-def interactive_readiness(
-    state: str, screen: str, agent: str, editor: GrokEditor | None
-) -> dict:
-    if agent != "grok":
-        return readiness(state, screen, agent)
-    if state not in {"working", "blocked", "error"} and dialog_visible(screen, agent=agent):
-        state = "blocked"
-    return {
-        "state": state,
-        "ready": state in {"idle", "done"} and editor is not None and editor.empty,
-    }
-
-
-def check_interactive_prompt(text: str, agent: str) -> None:
-    if agent == "grok" and text != text.strip():
-        raise PeerError("unsafe_prompt", "Grok prompt edge whitespace cannot be verified")
-
-
 def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict:
     foreground, state, reported = rex_identity(target)
     if action == "read":
         screen = rex_capture(target)
         # The CLI capture can resolve block IDs after a pane moves. Return only exact-scope reads.
-        rex_api(target, "process")
+        after = rex_api(target, "process")
+        after_fg = after.get("foreground")
+        if (
+            after.get("last_exit") is not None
+            or not isinstance(after_fg, dict)
+            or after_fg.get("pid") != foreground.get("pid")
+        ):
+            raise PeerError(
+                "target_unavailable",
+                "Rex foreground process changed during screen capture",
+            )
         return {"text": tail_lines(screen, lines)}
     if target.agent == "grok":
         screen, size = rex_grok_screen(target)
@@ -332,6 +328,8 @@ def rex_reply(target: Target, action: str, text: str | None, lines: int) -> dict
             )
         rex_write(target, "\r")
     except PeerError as exc:
+        if exc.code == "submission_unconfirmed":
+            raise
         raise PeerError(
             "submission_unconfirmed",
             "the prompt was typed but submission could not be confirmed",
@@ -364,11 +362,27 @@ def herdr_identity(herdr: str, target: Target) -> tuple[int, str]:
         raise PeerError("target_unavailable", "Herdr did not return the exact pane")
     foreground = process.get("foreground_processes")
     if isinstance(foreground, list):
+        matched_pid = None
         for member in foreground:
-            if matches_process(
-                member, target.agent, reported=target.agent in AGENT_IDENTITIES
+            if not isinstance(member, dict):
+                raise PeerError(
+                    "agent_mismatch",
+                    "Herdr returned an invalid foreground process entry",
+                )
+            names = {
+                process_basename(member.get(key)) for key in ("name", "path", "argv0")
+            }
+            if names & SHELLS:
+                raise PeerError(
+                    "agent_mismatch",
+                    "Herdr reported an active foreground shell in the pane",
+                )
+            if matched_pid is None and matches_process(
+                member, target.agent, reported=True
             ):
-                return member["pid"], state_word(info.get("agent_status"))
+                matched_pid = member["pid"]
+        if matched_pid is not None:
+            return matched_pid, state_word(info.get("agent_status"))
     raise PeerError(
         "agent_mismatch", "Herdr could not confirm the configured foreground agent"
     )
@@ -402,14 +416,16 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
         )
     assert text is not None
     check_interactive_prompt(text, target.agent)
-    run_backend([herdr, "pane", "send-text", target.pane, text], "herdr send-text")
+    run_backend(
+        [herdr, "pane", "send-text", target.pane, "--", text], "herdr send-text"
+    )
     try:
         next_pid, next_state = herdr_identity(herdr, target)
         after_typing = herdr_screen(herdr, target, "send", lines)
         if (
             next_pid != pid
             or next_state in {"working", "blocked", "error"}
-            or (target.agent == "grok" and next_state not in {"idle", "done"})
+            or (state in {"idle", "done"} and next_state not in {"idle", "done"})
             or dialog_visible(
                 after_typing,
                 agent=target.agent,
@@ -425,6 +441,8 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
             [herdr, "pane", "send-keys", target.pane, "enter"], "herdr send-keys"
         )
     except PeerError as exc:
+        if exc.code == "submission_unconfirmed":
+            raise
         raise PeerError(
             "submission_unconfirmed",
             "the prompt was typed but submission could not be confirmed",
@@ -433,28 +451,8 @@ def herdr_reply(target: Target, action: str, text: str | None, lines: int) -> di
 
 
 def bac_reply(target: Target, action: str, text: str | None, lines: int) -> dict:
-    bac = Path(__file__).parent / "bac" / "bin" / "bac"
-    argv = ["/bin/sh", str(bac), "peer", action, target.pane, target.agent]
-    if action in {"send", "read"}:
-        argv.append(text if text is not None else str(lines))
-    env = dict(os.environ, CHUANMEN_PYTHON=sys.executable)
-    # Capture the BAC JSON on failure as well as success so its refusal code survives.
-    output = run_backend(argv, "bac peer", env=env, check=False, timeout=75)
-    response = json_object(output, "bac peer")
-    if response.get("backend") != "hc" or response.get("pane_id") != target.pane:
-        raise PeerError("invalid_response", "bac peer returned an unexpected pane")
-    if response.get("ok") is True:
-        return {
-            key: response[key] for key in ("state", "ready", "text") if key in response
-        }
-    error = response.get("error")
-    if (
-        isinstance(error, dict)
-        and isinstance(error.get("code"), str)
-        and isinstance(error.get("message"), str)
-    ):
-        raise PeerError(error["code"], error["message"])
-    raise PeerError("backend_failed", "bac peer rejected the operation")
+    argument = text if action == "send" else (str(lines) if action == "read" else None)
+    return hc_reply(action, target.pane, target.agent, argument)
 
 
 def parse_action(action: str, args: list[str]) -> tuple[str, str | None, int, dict]:

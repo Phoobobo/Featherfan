@@ -44,6 +44,13 @@ export async function postBotMessage(
     'x-superbot-message-id': message.id,
   }
   if (target.token) headers.authorization = `Bearer ${target.token}`
-  const response = await fetchImpl(target.url, { method: 'POST', headers, body: JSON.stringify(deliveryBody(message)) })
+  const response = await fetchImpl(target.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(deliveryBody(message)),
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  })
+  await response.body?.cancel().catch(() => {})
   return { ok: response.ok, status: response.status }
 }

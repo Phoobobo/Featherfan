@@ -16,4 +16,6 @@ else
     bundle=$(CDPATH= cd -P -- "$prefix/current" && pwd -P) || fail 'no active release'
     [ "${bundle%/*}" = "$prefix/releases" ] || fail 'invalid active release path'
 fi
-exec "$bundle/runtime/python/bin/python3.12" -I -S -B "$bundle/launch.py" "$prefix" "$entry" "$@"
+python=$bundle/runtime/python/bin/python3
+[ -x "$python" ] || python=$bundle/runtime/python/bin/python3.12
+exec "$python" -I -S -B "$bundle/launch.py" "$prefix" "$entry" "$@"

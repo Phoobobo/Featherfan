@@ -30,16 +30,40 @@ SHELLS = {
 
 
 def wrapped_pattern(pattern: str) -> re.Pattern[str]:
-    # Letter runs in these patterns are literal UI text. A screen row can break
-    # between letters as well as between words, without changing the prompt.
-    return re.compile(
-        re.sub(
-            r"(?<=[a-z])(?=[a-z])",
-            lambda _: r"(?:[ \t]*\n[ \t]*)?",
-            pattern.replace(" ", r"\s+"),
-        ),
-        re.IGNORECASE | re.MULTILINE,
-    )
+    # Letter runs outside character classes and escapes are literal UI text.
+    # A screen row can break between letters as well as between words.
+    out: list[str] = []
+    in_class = False
+    class_start = -1
+    i = 0
+    length = len(pattern)
+    while i < length:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < length:
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            out.append(ch)
+            if ch == "]" and i > class_start:
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = i + 2 if i + 1 < length and pattern[i + 1] == "^" else i + 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch == " ":
+            out.append(r"\s+")
+            i += 1
+            continue
+        out.append(ch)
+        if "a" <= ch <= "z" and i + 1 < length and "a" <= pattern[i + 1] <= "z":
+            out.append(r"(?:[ \t]*\n[ \t]*)?")
+        i += 1
+    return re.compile("".join(out), re.IGNORECASE | re.MULTILINE)
 
 
 DIALOG = wrapped_pattern(
@@ -84,7 +108,7 @@ GROK_PICKER = wrapped_pattern(
 )
 GROK_PERMISSION = wrapped_pattern(
     r"^(?:(?:[0-9]+[.)]?|[>›❯]) (?:\([○◉●•]\) )?)?"
-    r"(?:yes, proceed|allow once)\n(?:[0-9]+[.)]? [^\n\0]+\n){0,8}"
+    r"(?:yes, proceed|allow once)\n(?:[0-9]+[.)]?[^\S\n]+[^\n\0]+\n){0,8}"
     r"(?:(?:[0-9]+[.)]?|[>›❯]) (?:\([○◉●•]\) )?)?"
     r"(?:no, reject(?: \(type to add feedback\))?|reject once)$"
 )
@@ -188,7 +212,7 @@ def line_count(value: str) -> int:
 
 
 def tail_lines(value: str, lines: int) -> str:
-    return "\n".join(value.rstrip("\n").split("\n")[-lines:])
+    return "\n".join(value.rstrip("\n").rsplit("\n", lines)[-lines:])
 
 
 def valid_agent(value: object) -> bool:
@@ -205,7 +229,11 @@ def validate_prompt(value: str) -> None:
         raise PeerError(
             "unsafe_prompt", "provide a nonempty prompt of at most 8192 characters"
         )
-    if any(unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value):
+    if any(
+        unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"}
+        or c in "\ufeff\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+        for c in value
+    ):
         raise PeerError(
             "unsafe_prompt",
             "prompt text must be a single line without control characters",
@@ -526,6 +554,24 @@ def readiness(state: str, screen: str, agent: str) -> dict:
     return {"state": "idle" if ready and state == "unknown" else state, "ready": ready}
 
 
+def interactive_readiness(
+    state: str, screen: str, agent: str, editor: GrokEditor | None
+) -> dict:
+    if agent != "grok":
+        return readiness(state, screen, agent)
+    if state not in {"working", "blocked", "error"} and dialog_visible(screen, agent=agent):
+        state = "blocked"
+    return {
+        "state": state,
+        "ready": state in {"idle", "done"} and editor is not None and editor.empty,
+    }
+
+
+def check_interactive_prompt(text: str, agent: str) -> None:
+    if agent == "grok" and text != text.strip():
+        raise PeerError("unsafe_prompt", "Grok prompt edge whitespace cannot be verified")
+
+
 def backend_command(variable: str, default: str) -> str:
     return os.environ.get(variable) or default
 
@@ -533,10 +579,19 @@ def backend_command(variable: str, default: str) -> str:
 def hc_reply(action: str, pane: str, agent: str, argument: str | None = None) -> dict:
     hc = backend_command("HC_BIN_PATH", "hc")
     socket = os.environ.get("HC_SOCKET")
-    if socket and not Path(socket).is_socket():
-        raise PeerError(
-            "backend_unavailable", "the configured hc socket does not exist"
-        )
+    if socket:
+        try:
+            is_sock = Path(socket).is_socket()
+        except OSError as exc:
+            raise PeerError(
+                "backend_unavailable", "the configured hc socket cannot be accessed"
+            ) from exc
+        if not is_sock:
+            raise PeerError(
+                "backend_unavailable", "the configured hc socket does not exist"
+            )
+    if action == "send" and os.environ.get("HC_TERMINAL_ID") == pane:
+        raise PeerError("self_target", "send requires a peer pane")
     terminal = json_object(run_backend([hc, "get", "--json", pane], "hc get"), "hc get")
     if terminal.get("address") != pane or terminal.get("state") != "live":
         raise PeerError(
@@ -557,7 +612,8 @@ def hc_reply(action: str, pane: str, agent: str, argument: str | None = None) ->
         return {"text": tail_lines(output, lines)}
 
     screen = run_backend([hc, "read", "--lines", "0", pane], "hc read")
-    ready = readiness(state, screen, agent)
+    editor = grok_editor(screen) if agent == "grok" else None
+    ready = interactive_readiness(state, screen, agent, editor)
     # hc only accepts idle or working for a guarded send, compared to the exact native word.
     ready["ready"] = ready["ready"] and state == "idle"
     if action == "status":
@@ -567,6 +623,7 @@ def hc_reply(action: str, pane: str, agent: str, argument: str | None = None) ->
             "target_not_ready", f"the configured hc agent is {ready['state']}"
         )
     assert argument is not None
+    check_interactive_prompt(argument, agent)
     # An inherited hc caller ID causes core to add a terminal message tag to the prompt.
     env = dict(os.environ)
     env.pop("HC_TERMINAL_ID", None)
