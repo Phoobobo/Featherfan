@@ -1,4 +1,6 @@
 """Launcher, installer and updater for the macOS arm64 release archive."""
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -39,30 +41,65 @@ def check(bundle, scratch):
                    stdout=subprocess.DEVNULL, check=True, timeout=60)
 
 
+@contextmanager
+def prefix_lock(prefix):
+    lock_path = prefix / ".update.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _refresh_launcher(destination, bin_dir, stage):
+    source = destination / "featherfan"
+    target = bin_dir / "featherfan"
+    if not source.is_file() or target.is_symlink():
+        return
+    temp_launcher = stage / "featherfan.next"
+    shutil.copy2(source, temp_launcher)
+    os.replace(temp_launcher, target)
+
+
 def publish(prefix, bundle, *, initial):
     commit = metadata(bundle)["commit"]
     releases = prefix / "releases"
     destination = releases / commit
-    if os.path.lexists(destination):
-        raise ValueError(f"release {commit} is already installed")
-    with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as tmp:
-        stage = Path(tmp)
-        candidate = stage / "bundle"
-        shutil.copytree(bundle, candidate, symlinks=True)
-        check(candidate, stage)
-        candidate.rename(destination)
-        if initial:
+    with prefix_lock(prefix):
+        if os.path.lexists(destination):
+            current = prefix / "current"
+            is_active = current.is_symlink() and current.resolve() == destination.resolve()
+            if is_active or (destination / ".ready").is_file():
+                raise ValueError(f"release {commit} is already installed")
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            else:
+                shutil.rmtree(destination)
+        with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as tmp:
+            stage = Path(tmp)
+            candidate = stage / "bundle"
+            shutil.copytree(bundle, candidate, symlinks=True)
+            check(candidate, stage)
+            (candidate / ".ready").write_text("ok\n", encoding="utf-8")
+            candidate.rename(destination)
             bin_dir = prefix / "bin"
-            bin_dir.mkdir(mode=0o700)
-            shutil.copy2(destination / "featherfan", bin_dir / "featherfan")
-            for name in MODULES:
-                (bin_dir / name).symlink_to("featherfan")
-        pointer = stage / "current"
-        pointer.symlink_to(Path("releases") / commit)
-        short = prefix / "bin" / "ff"
-        if not os.path.lexists(short):
-            short.symlink_to("../current/featherfan")
-        pointer.replace(prefix / "current")
+            if initial:
+                bin_dir.mkdir(mode=0o700)
+                shutil.copy2(destination / "featherfan", bin_dir / "featherfan")
+                for name in MODULES:
+                    (bin_dir / name).symlink_to("featherfan")
+            elif bin_dir.is_dir():
+                _refresh_launcher(destination, bin_dir, stage)
+            pointer = stage / "current"
+            pointer.symlink_to(Path("releases") / commit)
+            short = bin_dir / "ff"
+            if not os.path.lexists(short):
+                short.symlink_to("../current/featherfan")
+            pointer.replace(prefix / "current")
     print(f"Installed Featherfan {commit}: {prefix / 'bin' / 'featherfan'}")
 
 
@@ -210,11 +247,21 @@ def main(prefix_arg, entry, *argv):
             else:
                 update(prefix, argv[1], argv[2], data["commit"])
             return 0
+        if argv and argv[0] in MODULES:
+            entry, argv = argv[0], argv[1:]
     os.environ["PATH"] = str(BUNDLE / "bin") + os.pathsep + (os.environ.get("PATH") or "/usr/bin:/bin")
     if entry == "zhangluo":
         node = BUNDLE / "runtime" / "node" / "bin" / "node"
         os.environ.pop("NODE_OPTIONS", None)
         os.environ.pop("NODE_PATH", None)
+        state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+        state_dir = os.environ.setdefault("SUPERBOT_STATE", str(Path(state_home) / "featherfan" / "zhangluo"))
+        os.environ.setdefault("FEATHERFAN_CHUANMEN_BIN", str(BUNDLE / "bin" / "chuanmen"))
+        os.environ.setdefault("SUPERBOT_BAC_BIN", str(BUNDLE / "app" / "chuanmen" / "bac" / "bin" / "bac"))
+        os.environ.setdefault("BAC_STATE_DIR", str(Path(state_dir) / "bac" / "state"))
+        os.environ.setdefault("BAC_DATA_DIR", str(Path(state_dir) / "bac" / "data"))
+        os.environ.setdefault("BAC_CONFIG", str(Path(state_dir) / "bac" / "config.toml"))
+        os.environ.setdefault("BAC_ISOLATED_SCOPE", "featherfan")
         os.execv(node, [node, BUNDLE / "app" / "zhangluo" / "dist" / "cli.js", *argv])
     sys.path[:0] = [str(BUNDLE / "app"), str(BUNDLE / "app" / "site")]
     sys.argv = [entry, *argv]
