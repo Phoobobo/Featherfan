@@ -1,5 +1,7 @@
 # super-bot
 
+> 新版 Featherfan 工单（`order / propose / approve / result / accept`）及 GrokBot / Dots 主动看护规范请优先使用 [../featherfan-orders/SKILL.md](../featherfan-orders/SKILL.md)。本说明用于传统 BAC `sbot` 工作流。
+
 Grok Bot 用这份说明调用 super-bot。人只和你说话。你不要开第二个聊天代理，也不要直接跑 `hc` 或 `herdr`。
 
 ## 何时用

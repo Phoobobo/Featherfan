@@ -60,7 +60,7 @@ export async function startHttp(runtime: Runtime, port: number, options: HttpOpt
         if ('actor' in body || 'owner' in body) {
           throw new UserError('actor-mismatch', 'Order identity is assigned by the server')
         }
-        const result = await routeOrder(runtime, method, url.pathname, body, actor)
+        const result = await routeOrder(runtime, method, url.pathname, url.searchParams, body, actor)
         send(res, result.status, result.body)
         return
       }
@@ -128,11 +128,17 @@ async function routeOrder(
   runtime: Runtime,
   method: string,
   pathname: string,
+  searchParams: URLSearchParams,
   body: Record<string, unknown>,
   actor: OrderActor,
 ): Promise<{ status: number; body: unknown }> {
   const { orders } = runtime
   const match = /^\/v1\/orders\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/([a-z]+))?$/.exec(pathname)
+  if (pathname === '/v1/orders' && method === 'GET') {
+    const rawPending = searchParams.get('pending')
+    const pendingOnly = rawPending === '1' || rawPending === 'true'
+    return { status: 200, body: { orders: orders.list(actor, { pendingOnly }) } }
+  }
   if (pathname === '/v1/orders' && method === 'POST') {
     return { status: 200, body: { order: orders.create(actor, body) } }
   }

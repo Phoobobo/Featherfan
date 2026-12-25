@@ -18,7 +18,7 @@ from .auth import PersonalOAuth
 from .bridge import DotsBridge
 from .config import Settings
 from .errors import BridgeError
-from .featherfan import OPERATE_SCOPE, FeatherfanConfig
+from .featherfan import OPERATE_SCOPE, FeatherfanConfig, ZhangluoOrderWatcher
 from .mcp import create_mcp
 from .models import MessageInput, ReceivedAcknowledgement, ReceivedQuery
 
@@ -164,7 +164,19 @@ def create_app(
             extra_scopes=(OPERATE_SCOPE,) if operate else (),
         )
         auth.on_revoke = bridge.revoke_subscriptions
-    mcp = create_mcp(bridge, auth, no_auth=no_auth, featherfan=featherfan)
+    order_watcher = (
+        ZhangluoOrderWatcher(
+            featherfan.zhangluo,
+            bridge,
+            interval_seconds=featherfan.order_watch_interval,
+            channel=featherfan.order_channel,
+        )
+        if featherfan.zhangluo is not None
+        else None
+    )
+    mcp = create_mcp(
+        bridge, auth, no_auth=no_auth, featherfan=featherfan, order_watcher=order_watcher
+    )
     public = urlsplit(settings.public_base_url)
     local_origins = {
         f"http://127.0.0.1:{settings.port}",
@@ -312,8 +324,12 @@ def create_app(
             try:
                 if start_worker:
                     await bridge.start()
+                    if order_watcher is not None:
+                        await order_watcher.start()
                 yield
             finally:
+                if order_watcher is not None:
+                    await order_watcher.close()
                 await bridge.close()
 
     app = Starlette(
@@ -342,6 +358,7 @@ def create_app(
     app.state.bridge = bridge
     app.state.auth = auth
     app.state.mcp = mcp
+    app.state.order_watcher = order_watcher
     return app
 
 
