@@ -353,4 +353,98 @@ describe('Zhangluo orders', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('lists actor-scoped orders and proactively pushes GrokBot notifications on proposal, result, blocked, and stalled states', async () => {
+    const dir = tempDir()
+    const fixture = fixtureTransport(dir)
+    let nowMs = Date.parse('2026-12-20T10:00:00.000Z')
+    const clock = { now: () => new Date(nowMs), ms: () => nowMs }
+    const pushed: Record<string, unknown>[] = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      pushed.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response('{}', { status: 200 })
+    }
+    const runtime = new Runtime({
+      dir,
+      adapter: 'fake',
+      allowLive: true,
+      clock,
+      orderStallMs: 60_000,
+      bot: { url: 'http://127.0.0.1:49999/bot-hook', token: 'grok-secret' },
+      fetchImpl,
+      orders: { targets: ['alpha', 'beta'], bridgeTargets: ['beta'], bin: fixture.bin },
+    })
+    const server = await startHttp(runtime, 0, { operatorToken, bridgeToken })
+    try {
+      const opOrder = runtime.orders.create('operator', { id: 'grok-1', target: 'alpha', brief: 'Build check' })
+      const dotOrder = runtime.orders.create('dot', { id: 'dot-1', target: 'beta', brief: 'Dot check' })
+      expect(opOrder.state).toBe('draft')
+      expect(dotOrder.state).toBe('draft')
+
+      const opListRes = await fetch(`${server.url}/v1/orders`, { headers: operator })
+      const opList = (await opListRes.json()) as { orders: Order[] }
+      expect(opList.orders.map((item) => item.id)).toEqual(['grok-1'])
+
+      const dotListRes = await fetch(`${server.url}/v1/orders`, { headers: dot })
+      const dotList = (await dotListRes.json()) as { orders: Order[] }
+      expect(dotList.orders.map((item) => item.id)).toEqual(['dot-1'])
+
+      const proposed = await runtime.orders.dispatch('operator', 'grok-1', { revision: 0 }, 'plan')
+      const dotProposed = await runtime.orders.dispatch('dot', 'dot-1', { revision: 0 }, 'plan')
+
+      const pendingRes = await fetch(`${server.url}/v1/orders?pending=1`, { headers: operator })
+      const pendingList = (await pendingRes.json()) as { orders: Order[] }
+      expect(pendingList.orders.map((item) => item.id)).toEqual(['grok-1'])
+
+      // Still working, past stall threshold -> operator gets one order_stalled push; dot does not push to GrokBot.
+      fixture.state('working')
+      nowMs += 65_000
+      await runtime.tick()
+      expect(pushed).toHaveLength(1)
+      expect(pushed[0]?.data).toMatchObject({ source: 'zhangluo', kind: 'order_stalled', orderId: 'grok-1' })
+
+      // Duplicate tick stays deduplicated.
+      await runtime.tick()
+      expect(pushed).toHaveLength(1)
+
+      // Pane becomes blocked -> operator gets one order_blocked push.
+      fixture.state('blocked')
+      await runtime.tick()
+      expect(pushed).toHaveLength(2)
+      expect(pushed[1]?.data).toMatchObject({ source: 'zhangluo', kind: 'order_blocked', orderId: 'grok-1' })
+
+      // Worker emits proposal receipts -> operator receives proposal_received; dot order advances silently without hitting GrokBot hook.
+      fixture.state('idle')
+      fixture.capture(
+        `${receipt(proposed.assignment?.id, 'Plan A for Grok')}\n${receipt(dotProposed.assignment?.id, 'Plan B for Dot')}`,
+      )
+      await runtime.tick()
+      expect(pushed).toHaveLength(3)
+      expect(pushed[2]?.data).toMatchObject({
+        source: 'zhangluo',
+        kind: 'proposal_received',
+        orderId: 'grok-1',
+        revision: 1,
+        plan: 'Plan A for Grok',
+      })
+      expect(runtime.orders.get('dot', 'dot-1')).toMatchObject({ state: 'planned', revision: 1, plan: 'Plan B for Dot' })
+
+      // Operator approves -> worker emits execution receipt -> operator receives result_received.
+      const execOrder = await runtime.orders.dispatch('operator', 'grok-1', { revision: 1 }, 'execute')
+      fixture.capture(receipt(execOrder.assignment?.id, 'All checks green.'))
+      await runtime.tick()
+      expect(pushed).toHaveLength(4)
+      expect(pushed[3]?.data).toMatchObject({
+        source: 'zhangluo',
+        kind: 'result_received',
+        orderId: 'grok-1',
+        revision: 1,
+        state: 'review',
+      })
+    } finally {
+      await server.close()
+      runtime.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

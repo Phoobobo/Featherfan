@@ -51,6 +51,24 @@ export interface Order {
   history: HistoryEntry[]
 }
 
+export type OrderWatchEventKind = 'proposal_received' | 'result_received' | 'order_blocked' | 'order_stalled'
+
+export interface OrderWatchEvent {
+  kind: OrderWatchEventKind
+  owner: OrderActor
+  orderId: string
+  target: string
+  revision: number
+  state: OrderState
+  assignmentId: string
+  phase: OrderAssignment['phase']
+  at: string
+  detail?: string
+  plan?: string
+  result?: OrderResult
+  observation?: Observation
+}
+
 export interface OrderOptions {
   targets?: readonly string[]
   bridgeTargets?: readonly string[]
@@ -101,6 +119,40 @@ export class Orders {
     if (!order) throw new UserError('order-not-found', 'Order not found')
     this.checkCurrentGrant(order)
     return order
+  }
+
+  list(actor: OrderActor, options: { pendingOnly?: boolean } = {}): Order[] {
+    return this.store.list<Order>('order').filter((order) => {
+      if (order.owner !== actor) return false
+      if (!this.hasCurrentGrant(order)) return false
+      if (options.pendingOnly && !pending.has(order.state)) return false
+      return true
+    })
+  }
+
+  async watchPending(options: { stalledAfterMs?: number } = {}): Promise<OrderWatchEvent[]> {
+    const stalledAfterMs = options.stalledAfterMs ?? 5 * 60 * 1000
+    const candidates = this.store.list<Order>('order').filter(
+      (order) => pending.has(order.state) && order.assignment && this.hasCurrentGrant(order),
+    )
+    const events: OrderWatchEvent[] = []
+    for (const candidate of candidates) {
+      const assignment = candidate.assignment
+      if (!assignment) continue
+      let updated: Order
+      try {
+        updated = await this.collect(candidate.owner, candidate.id)
+      } catch {
+        continue
+      }
+      const event = this.classifyWatchEvent(updated, assignment, stalledAfterMs)
+      if (!event) continue
+      const dedupeKey = `${event.owner}:${event.orderId}:${event.assignmentId}:${event.kind}`
+      if (this.markWatchEventNotified(dedupeKey, event.at)) {
+        events.push(event)
+      }
+    }
+    return events
   }
 
   plan(actor: OrderActor, id: string, body: Record<string, unknown>): Order {
@@ -329,6 +381,110 @@ export class Orders {
 
   private checkCurrentGrant(order: Order): void {
     if (order.owner === 'dot') this.allowedTarget(order.owner, order.target)
+  }
+
+  private hasCurrentGrant(order: Order): boolean {
+    if (order.owner === 'dot') {
+      return aliasPattern.test(order.target) && this.targets.has(order.target) && this.bridgeTargets.has(order.target)
+    }
+    return aliasPattern.test(order.target) && this.targets.has(order.target)
+  }
+
+  private classifyWatchEvent(
+    updated: Order,
+    assignment: OrderAssignment,
+    stalledAfterMs: number,
+  ): OrderWatchEvent | undefined {
+    const at = this.timestamp()
+    if (assignment.phase === 'plan' && updated.state === 'planned' && updated.plan) {
+      const matched = updated.history.some(
+        (entry) =>
+          entry.event === 'proposal_received'
+          && entry.revision === updated.revision
+          && entry.data?.assignment?.id === assignment.id,
+      )
+      if (matched) {
+        return {
+          kind: 'proposal_received',
+          owner: updated.owner,
+          orderId: updated.id,
+          target: updated.target,
+          revision: updated.revision,
+          state: updated.state,
+          assignmentId: assignment.id,
+          phase: assignment.phase,
+          at,
+          plan: updated.plan,
+          observation: updated.observation,
+        }
+      }
+    }
+    if (
+      assignment.phase === 'execute'
+      && updated.state === 'review'
+      && updated.result?.assignmentId === assignment.id
+    ) {
+      return {
+        kind: 'result_received',
+        owner: updated.owner,
+        orderId: updated.id,
+        target: updated.target,
+        revision: updated.revision,
+        state: updated.state,
+        assignmentId: assignment.id,
+        phase: assignment.phase,
+        at,
+        result: updated.result,
+        observation: updated.observation,
+      }
+    }
+    if (!pending.has(updated.state) || updated.assignment?.id !== assignment.id) {
+      return undefined
+    }
+    if (updated.observation?.state === 'blocked') {
+      return {
+        kind: 'order_blocked',
+        owner: updated.owner,
+        orderId: updated.id,
+        target: updated.target,
+        revision: updated.revision,
+        state: updated.state,
+        assignmentId: assignment.id,
+        phase: assignment.phase,
+        at,
+        detail: updated.observation.detail ?? 'Worker pane reported blocked (check approval dialog or input state)',
+        observation: updated.observation,
+      }
+    }
+    const dispatchedAt = Date.parse(assignment.at)
+    if (stalledAfterMs > 0 && Number.isFinite(dispatchedAt) && this.now().getTime() - dispatchedAt >= stalledAfterMs) {
+      return {
+        kind: 'order_stalled',
+        owner: updated.owner,
+        orderId: updated.id,
+        target: updated.target,
+        revision: updated.revision,
+        state: updated.state,
+        assignmentId: assignment.id,
+        phase: assignment.phase,
+        at,
+        detail: updated.observation?.detail ?? `No matching worker receipt after ${Math.round(stalledAfterMs / 1000)}s`,
+        observation: updated.observation,
+      }
+    }
+    return undefined
+  }
+
+  private markWatchEventNotified(key: string, at: string): boolean {
+    return this.store.atomic(() => {
+      const seen = { ...(this.store.meta<Record<string, string>>('order-watch-notified') ?? {}) }
+      if (key in seen) return false
+      seen[key] = at
+      const entries = Object.entries(seen)
+      const trimmed = entries.length > 500 ? Object.fromEntries(entries.slice(-500)) : seen
+      this.store.setMeta('order-watch-notified', trimmed)
+      return true
+    })
   }
 
   private allowedTarget(actor: OrderActor, value: unknown): string {

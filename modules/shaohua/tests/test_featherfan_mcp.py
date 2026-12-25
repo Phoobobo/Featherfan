@@ -90,6 +90,8 @@ def coordinator(monkeypatch):
         calls.append((request.method, request.url.path, body))
         action = request.path_params.get("action")
         if "id" not in request.path_params:
+            if request.method == "GET":
+                return JSONResponse({"orders": [order]})
             order.update(body)
         elif action == "plan":
             order.update(plan=body["plan"], state="planned", revision=body["revision"] + 1)
@@ -103,7 +105,13 @@ def coordinator(monkeypatch):
                 },
             )
         elif action == "result" and order["assignment"]["phase"] == "plan":
-            order.update(state="planned", plan="Agent plan", revision=order["revision"] + 1)
+            next_rev = order["revision"] + 1
+            order.update(
+                state="planned",
+                plan="Agent plan",
+                revision=next_rev,
+                history=[{"event": "proposal_received", "revision": next_rev}],
+            )
         elif action == "result":
             order.update(
                 state="review",
@@ -119,7 +127,7 @@ def coordinator(monkeypatch):
 
     app = Starlette(
         routes=[
-            Route("/v1/orders", orders, methods=["POST"]),
+            Route("/v1/orders", orders, methods=["GET", "POST"]),
             Route("/v1/orders/{id}", orders),
             Route("/v1/orders/{id}/{action}", orders, methods=["POST"]),
         ]
@@ -517,3 +525,51 @@ async def test_existing_orders_require_current_grant_before_read_or_action(tmp_p
             assert denied["isError"]
             assert "'writer'" not in str(denied)
     assert calls == [("GET", "/v1/orders/memo", None)] * 4
+
+
+async def test_order_watcher_wakes_subscribed_dot_on_proposal_and_result(tmp_path, monkeypatch):
+    coordinator(monkeypatch)
+    async with running_app(tmp_path) as (client, app, bridge, webhook):
+        token = (await login(client, scope=SCOPES))["access_token"]
+        await subscribe(client, token)
+        watcher = app.state.order_watcher
+        assert watcher is not None
+
+        # Create and propose a plan without calling zhangluo_result synchronously.
+        assert not (
+            await tool(
+                client, token, "zhangluo_order", id="memo", target="writer", brief="Write memo"
+            )
+        ).get("isError")
+        assert not (await tool(client, token, "zhangluo_propose", id="memo", revision=0)).get(
+            "isError"
+        )
+
+        # Listing tool exposes the Dot's order.
+        listed = await tool(client, token, "zhangluo_orders", pending_only=True)
+        assert not listed.get("isError")
+        assert [item["id"] for item in listed["structuredContent"]["orders"]] == ["memo"]
+
+        # Background watcher polls, collects the proposal, and wakes the Dot once.
+        assert await watcher.poll_once() == 1
+        assert await watcher.poll_once() == 0
+        assert await bridge.process_next()
+        proposal_event = webhook.events[-1][0]["data"]
+        assert proposal_event["metadata"]["source"] == "zhangluo"
+        assert proposal_event["metadata"]["kind"] == "order_proposal"
+        assert proposal_event["metadata"]["featherfan_order_id"] == "memo"
+        assert proposal_event["metadata"]["revision"] == 1
+        assert "Agent plan" in proposal_event["text"]
+
+        # Approve execution -> background watcher collects review result and wakes the Dot once.
+        assert not (await tool(client, token, "zhangluo_approve", id="memo", revision=1)).get(
+            "isError"
+        )
+        assert await watcher.poll_once() == 1
+        assert await watcher.poll_once() == 0
+        assert await bridge.process_next()
+        result_event = webhook.events[-1][0]["data"]
+        assert result_event["metadata"]["source"] == "zhangluo"
+        assert result_event["metadata"]["kind"] == "order_result"
+        assert result_event["metadata"]["assignment_id"] == "fixture-turn"
+        assert "Finished." in result_event["text"]
