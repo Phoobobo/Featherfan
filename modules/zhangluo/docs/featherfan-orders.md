@@ -60,6 +60,7 @@ Success responses use `{"order":{...}}`. Revision starts at zero. `POST` bodies 
 
 | Method and path | Body | Purpose |
 | --- | --- | --- |
+| `GET /v1/orders` | | List the caller's orders (`?pending=1` for active dispatches only) |
 | `POST /v1/orders` | `{id,target,brief}` | Create a draft |
 | `GET /v1/orders/:id` | | Inspect progress and history |
 | `POST /v1/orders/:id/note` | `{note}` | Record feedback for the next proposal |
@@ -69,5 +70,14 @@ Success responses use `{"order":{...}}`. Revision starts at zero. `POST` bodies 
 | `POST /v1/orders/:id/result` | `{}` | Poll the assigned worker for the current phase |
 | `POST /v1/orders/:id/accept` | `{revision}` | Complete an order after human review |
 | `POST /v1/orders/:id/handoff` | `{revision,target,reason}` | Reassign to a configured target |
+
+## Proactive watching & Bot babysitting
+
+When `zhangluo serve` runs, its background tick periodically collects pending orders (`dispatching`, `dispatched`, `dispatch_unknown`). On meaningful transitions (`proposal_received`, `result_received`, `order_blocked`, or `order_stalled` after `FEATHERFAN_ORDER_STALL_MS`, default 5 minutes):
+
+- **Operator / GrokBot orders (`owner: "operator"`)**: Zhangluo enqueues a deduplicated outbox notification delivered to `SUPERBOT_BOT_URL` (push) or `/v1/inbox` (pull).
+- **Dots orders (`owner: "dot"`)**: Shaohua's background `ZhangluoOrderWatcher` polls Zhangluo with the existing `FEATHERFAN_BRIDGE_TOKEN` (`FEATHERFAN_ORDER_WATCH_INTERVAL`, default 10s; optional `FEATHERFAN_ORDER_CHANNEL`) and wakes the subscribed Dot via an `app.message.created` MCP Event (`metadata.source="zhangluo"`).
+
+Pair your GrokBot or Dots assistant with [skills/featherfan-orders/SKILL.md](../skills/featherfan-orders/SKILL.md) so the bot summarizes plans/results, escalates blocked panes, and still waits for explicit human approval and acceptance.
 
 The bounded module tests use a local Chuanmen subprocess fixture, a loopback HTTP server, and isolated SQLite state. They exercise real command arguments and durable order transitions. A live coding agent, real pane, or Dots bridge requires separate acceptance.
