@@ -142,12 +142,16 @@ function open(rest: string[]): Runtime {
   const simulate = flag(rest, '--simulate')
   const live = flag(rest, '--live')
   if (simulate && live) throw new Error('simulate 和 live 不能一起开')
+  const rawStall = process.env.FEATHERFAN_ORDER_STALL_MS
+  const parsedStall = rawStall ? Number(rawStall) : undefined
+  const orderStallMs = parsedStall !== undefined && Number.isFinite(parsedStall) && parsedStall > 0 ? parsedStall : undefined
   return new Runtime({
     dir: process.env.SUPERBOT_STATE || path.join(process.cwd(), 'data', 'superbot'),
     adapter: simulate ? 'fake' : 'real',
     profile: BAC_V1,
     mode: live ? 'live' : 'dry-run',
     allowLive: live,
+    orderStallMs,
     bacBin: process.env.SUPERBOT_BAC_BIN,
     orders: {
       bin: process.env.FEATHERFAN_CHUANMEN_BIN,
@@ -166,38 +170,43 @@ function targetAliases(value: string | undefined): string[] {
 
 async function orderRequest(argv: string[]): Promise<unknown> {
   const [action, ...args] = argv
-  const id = required(args, '--id')
-  const orderPath = `/v1/orders/${encodeURIComponent(id)}`
-  const revision = () => Number(required(args, '--revision'))
-  let endpoint = `${orderPath}/${action}`
+  let endpoint: string
   let body: Record<string, unknown> | undefined
-  switch (action) {
-    case 'create':
-      endpoint = '/v1/orders'
-      body = { id, target: required(args, '--target'), brief: required(args, '--brief') }
-      break
-    case 'show':
-      endpoint = orderPath
-      break
-    case 'plan':
-      body = { revision: revision(), plan: required(args, '--plan') }
-      break
-    case 'handoff':
-      body = { revision: revision(), target: required(args, '--target'), reason: required(args, '--reason') }
-      break
-    case 'propose':
-    case 'approve':
-    case 'accept':
-      body = { revision: revision() }
-      break
-    case 'result':
-      body = {}
-      break
-    case 'note':
-      body = { note: required(args, '--note') }
-      break
-    default:
-      throw new UserError('bad-action', 'See zhangluo help for order commands')
+  if (action === 'list') {
+    endpoint = flag(args, '--pending') ? '/v1/orders?pending=1' : '/v1/orders'
+  } else {
+    const id = required(args, '--id')
+    const orderPath = `/v1/orders/${encodeURIComponent(id)}`
+    const revision = () => Number(required(args, '--revision'))
+    endpoint = `${orderPath}/${action}`
+    switch (action) {
+      case 'create':
+        endpoint = '/v1/orders'
+        body = { id, target: required(args, '--target'), brief: required(args, '--brief') }
+        break
+      case 'show':
+        endpoint = orderPath
+        break
+      case 'plan':
+        body = { revision: revision(), plan: required(args, '--plan') }
+        break
+      case 'handoff':
+        body = { revision: revision(), target: required(args, '--target'), reason: required(args, '--reason') }
+        break
+      case 'propose':
+      case 'approve':
+      case 'accept':
+        body = { revision: revision() }
+        break
+      case 'result':
+        body = {}
+        break
+      case 'note':
+        body = { note: required(args, '--note') }
+        break
+      default:
+        throw new UserError('bad-action', 'See zhangluo help for order commands')
+    }
   }
   const port = Number(flagValue(args, '--port') ?? 47231)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UserError('bad-port', 'Invalid Zhangluo port')

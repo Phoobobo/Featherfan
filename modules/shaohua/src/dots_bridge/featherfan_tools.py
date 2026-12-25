@@ -12,7 +12,14 @@ from fastmcp.server.auth import require_scopes
 from pydantic import Field
 
 from .errors import BridgeError
-from .featherfan import OPERATE_SCOPE, ORDER_NAME, PANE_ALIAS, Chuanmen, Zhangluo
+from .featherfan import (
+    OPERATE_SCOPE,
+    ORDER_NAME,
+    PANE_ALIAS,
+    Chuanmen,
+    Zhangluo,
+    ZhangluoOrderWatcher,
+)
 
 if TYPE_CHECKING:
     from .mcp import BridgeBackend
@@ -94,7 +101,13 @@ def register_chuanmen_tools(mcp: FastMCP, chuanmen: Chuanmen) -> None:
             return await chuanmen.call("send", target, _text(text))
 
 
-def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBackend) -> None:
+def register_zhangluo_tools(
+    mcp: FastMCP,
+    zhangluo: Zhangluo,
+    bridge: BridgeBackend,
+    *,
+    order_watcher: ZhangluoOrderWatcher | None = None,
+) -> None:
     @_tool(mcp)
     async def zhangluo_order(
         id: OrderName, target: OrderName, brief: ShortOrderText
@@ -103,6 +116,11 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
         return await zhangluo.order(
             id, "create", target=target, brief=_order_text(brief, SHORT_ORDER_LIMIT)
         )
+
+    @_tool(mcp, read_only=True)
+    async def zhangluo_orders(pending_only: bool = False) -> dict[str, Any]:
+        """List this Dot's Zhangluo orders, optionally only pending ones."""
+        return {"orders": await zhangluo.list_orders(pending_only=pending_only)}
 
     @_tool(mcp, read_only=True)
     async def zhangluo_refresh(id: OrderName) -> dict[str, Any]:
@@ -118,7 +136,7 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
 
     @_tool(mcp)
     async def zhangluo_propose(id: OrderName, revision: Revision) -> dict[str, Any]:
-        """Ask the assigned agent for a plan. Use zhangluo_result to collect the proposal."""
+        """Ask the assigned agent for a plan; wait for order_proposal or call zhangluo_result."""
         return await zhangluo.order(id, "propose", revision=revision)
 
     @_tool(mcp)
@@ -129,7 +147,10 @@ def register_zhangluo_tools(mcp: FastMCP, zhangluo: Zhangluo, bridge: BridgeBack
     @_tool(mcp)
     async def zhangluo_result(id: OrderName) -> dict[str, Any]:
         """Collect the assigned agent's plan or work result and return it to this conversation."""
-        return await zhangluo.order(id, "result")
+        response = await zhangluo.order(id, "result")
+        if order_watcher is not None and isinstance(response.get("order"), dict):
+            order_watcher.mark_seen(response["order"])
+        return response
 
     @_tool(mcp)
     async def zhangluo_accept(id: OrderName, revision: Revision) -> dict[str, Any]:
