@@ -174,17 +174,6 @@ export function planAssignment(input: PlanInput): PlanRecord {
       sample: { seed, roll: 0, considered, excluded, selection: 'none' },
     })
   }
-  if (input.preference.unknownQuota === 'block' && !quota.usable) {
-    return blocked(input, {
-      model,
-      quota,
-      block: {
-        code: quota.status === 'expired' ? 'quota_expired' : 'quota_unknown',
-        detail: '额度不是一条仍有效的读数，当前偏好要求这时停下来',
-      },
-      sample: { seed, roll: 0, considered, excluded, selection: 'none' },
-    })
-  }
   const picked = sample(considered, rng)
   const selection = picked.item.kind === primary ? 'primary' : 'explored'
   return finish(input, picked.item.kind, selection, considered, excluded, picked.roll, seed, model, quota, cost)

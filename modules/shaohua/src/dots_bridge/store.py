@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -57,6 +58,8 @@ CREATE TABLE IF NOT EXISTS messages (
     event TEXT NOT NULL, superseded_by TEXT, cancelled_at REAL
 );
 CREATE INDEX IF NOT EXISTS messages_pending ON messages(delivery_status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS messages_subscription ON messages(subscription_id);
+CREATE INDEX IF NOT EXISTS messages_expires ON messages(expires_at);
 CREATE TABLE IF NOT EXISTS received_consumers (
     consumer_id TEXT PRIMARY KEY, channel TEXT, cursor INTEGER NOT NULL DEFAULT 0
 );
@@ -74,8 +77,16 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.path.is_symlink():
             raise BridgeError("storage_error", "Database must not be a symbolic link.", 500)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
+        fd = os.open(
+            self.path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA busy_timeout=10000")
@@ -84,7 +95,12 @@ class Store:
     async def run(self, operation: Callable[[sqlite3.Connection], T]) -> T:
         try:
             return await asyncio.to_thread(self._execute, operation)
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as exc:
+            logging.getLogger(__name__).warning(
+                "bridge_storage_error type=%s code=%s",
+                type(exc).__name__,
+                getattr(exc, "sqlite_errorcode", None),
+            )
             raise BridgeError(
                 "storage_error", "Could not access the bridge database.", 500
             ) from None
@@ -139,6 +155,8 @@ class Store:
                 )
 
     async def initialize(self):
+        if self._ready:
+            return
         async with self._lock:
             if self._ready:
                 return
@@ -193,16 +211,17 @@ class Store:
                 for statement in RECEIVED_INDEX_SCHEMA.split(";"):
                     if statement.strip():
                         db.execute(statement)
-                # A final reply is backfilled even when progress for the same
-                # request already exists. The partial unique index prevents repeats.
-                replies = db.execute(
-                    "SELECT * FROM messages WHERE reply IS NOT NULL AND request_id NOT IN "
-                    "(SELECT request_id FROM received_messages "
-                    "WHERE kind='reply' AND request_id IS NOT NULL) "
-                    "ORDER BY COALESCE(replied_at, created_at), request_id"
-                ).fetchall()
-                for reply in replies:
-                    self._append_reply(db, reply)
+                # A final reply is backfilled on upgrades from older schemas.
+                # In schema v5 save_reply writes received_messages atomically.
+                if not version or version[0] != b"5":
+                    replies = db.execute(
+                        "SELECT * FROM messages WHERE reply IS NOT NULL AND request_id NOT IN "
+                        "(SELECT request_id FROM received_messages "
+                        "WHERE kind='reply' AND request_id IS NOT NULL) "
+                        "ORDER BY COALESCE(replied_at, created_at), request_id"
+                    ).fetchall()
+                    for reply in replies:
+                        self._append_reply(db, reply)
                 db.execute(
                     "INSERT INTO bridge_meta VALUES ('schema', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -661,6 +680,18 @@ class Store:
 
     async def get_consumer_cursor(self, consumer_id: str, channel: str | None = None) -> int:
         def query(db):
+            row = db.execute(
+                "SELECT channel, cursor FROM received_consumers WHERE consumer_id=?",
+                (consumer_id,),
+            ).fetchone()
+            if row:
+                if row["channel"] != channel:
+                    raise BridgeError(
+                        "consumer_channel_conflict",
+                        "This consumer ID is already bound to a different channel filter.",
+                        409,
+                    )
+                return row["cursor"]
             db.execute("BEGIN IMMEDIATE")
             return self._consumer_cursor(db, consumer_id, channel)
 
@@ -740,14 +771,18 @@ class Store:
         status_code: int | None,
         error: str | None,
         next_attempt_at: float,
+        expected_attempt: int | None = None,
     ):
-        await self.run(
-            lambda db: db.execute(
-                "UPDATE messages SET delivery_status=?, status_code=?, error=?, next_attempt_at=?, "
-                "lease_until=NULL WHERE request_id=? AND delivery_status='delivering'",
-                (status, status_code, error, next_attempt_at, request_id),
-            )
+        sql = (
+            "UPDATE messages SET delivery_status=?, status_code=?, error=?, "
+            "next_attempt_at=?, lease_until=NULL "
+            "WHERE request_id=? AND delivery_status='delivering'"
         )
+        params: tuple[Any, ...] = (status, status_code, error, next_attempt_at, request_id)
+        if expected_attempt is not None:
+            sql += " AND attempts=?"
+            params = (*params, expected_attempt)
+        await self.run(lambda db: db.execute(sql, params))
 
     async def prune(self, older_than: float) -> int:
         def prune(db):

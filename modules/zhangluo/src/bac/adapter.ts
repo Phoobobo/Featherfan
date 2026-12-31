@@ -8,7 +8,12 @@ export interface SpawnRequest {
   shell: false
 }
 
-export type SpawnFn = (request: SpawnRequest) => Promise<{ code: number | null; stdout: string; timedOut: boolean }>
+export type SpawnFn = (request: SpawnRequest) => Promise<{
+  code: number | null
+  stdout: string
+  timedOut: boolean
+  spawnError?: string
+}>
 
 export interface AdapterCall {
   op: 'launch' | 'send' | 'handover' | 'read' | 'status' | 'stop'

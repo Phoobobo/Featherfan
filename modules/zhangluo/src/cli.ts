@@ -92,9 +92,24 @@ async function main(argv: string[]): Promise<number> {
     runtime = open(rest)
     if (command === 'serve') {
       const port = Number(flagValue(rest, '--port') ?? 47231)
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        throw new UserError('bad-port', '--port must be an integer between 0 and 65535')
+      }
       const http = await startHttp(runtime, port)
+      let ticking = false
+      const timer = setInterval(() => {
+        if (ticking) return
+        ticking = true
+        void runtime?.tick().catch(() => {}).finally(() => {
+          ticking = false
+        })
+      }, 5_000)
+      timer.unref()
       process.stdout.write(`${JSON.stringify({ url: http.url, health: `${http.url}/v1/health` })}\n`)
-      await shutdown(http.close)
+      await shutdown(async () => {
+        clearInterval(timer)
+        await http.close()
+      })
       return 0
     }
     const body = await dispatch(runtime, command, rest)

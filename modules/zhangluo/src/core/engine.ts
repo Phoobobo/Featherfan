@@ -572,6 +572,14 @@ export class Engine {
       row.status = row.idempotent ? 'dead' : 'unknown'
       row.lastError = message
       this.store.writeEffect(row)
+      if (row.kind === 'reply') {
+        const id = String(row.payload.messageId ?? row.key)
+        const botMessage = this.store.get<BotMessage>('message', id)
+        if (botMessage && botMessage.status === 'queued') {
+          botMessage.status = 'failed'
+          this.store.put('message', botMessage.id, botMessage)
+        }
+      }
       if (!row.idempotent) this.unknownResult(row, [])
     })
   }
@@ -1263,6 +1271,8 @@ export class Engine {
     verify.evidenceIds = []
     verify.block = undefined
     verify.boundHead = undefined
+    verify.stuckNotified = undefined
+    verify.attention = undefined
     ticket.assignmentIds.push(rework.id)
     ticket.workflow = workflow
     this.store.put('assignment', rework.id, rework)

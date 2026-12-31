@@ -30,6 +30,7 @@ export class Store {
   readonly db: DatabaseSync
   private depth = 0
   private seq = 0
+  private closed = false
   private domainToken: symbol | undefined
   private domainOpen = 0
   private readonly releaseLock: () => void
@@ -40,6 +41,7 @@ export class Store {
     this.db = new DatabaseSync(path.join(dir, 'superbot.sqlite'))
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS doc (
         collection TEXT NOT NULL,
@@ -59,6 +61,7 @@ export class Store {
         last_error TEXT,
         PRIMARY KEY (kind, key)
       );
+      CREATE INDEX IF NOT EXISTS idx_effect_due ON effect (status, due, seq);
       CREATE TABLE IF NOT EXISTS seen_callback (
         dedupe_key TEXT PRIMARY KEY,
         json TEXT NOT NULL,
@@ -70,29 +73,43 @@ export class Store {
   }
 
   close(): void {
-    this.db.close()
-    this.releaseLock()
+    if (this.closed) return
+    this.closed = true
+    try {
+      this.db.close()
+    } finally {
+      this.releaseLock()
+    }
   }
 
   atomic<T>(work: () => T): T {
     const outer = this.depth === 0
+    const sp = outer ? undefined : `sp_${this.depth}`
     if (outer) this.db.exec('BEGIN IMMEDIATE')
+    else this.db.exec(`SAVEPOINT ${sp}`)
     this.depth += 1
     try {
       const result = work()
-      this.depth -= 1
       if (outer) this.db.exec('COMMIT')
+      else this.db.exec(`RELEASE SAVEPOINT ${sp}`)
       return result
     } catch (error) {
-      this.depth -= 1
       if (outer) {
         try {
           this.db.exec('ROLLBACK')
         } catch {
           /* already rolled back */
         }
+      } else {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`)
+        } catch {
+          /* already rolled back */
+        }
       }
       throw error
+    } finally {
+      this.depth -= 1
     }
   }
 
@@ -237,22 +254,37 @@ export class Store {
   }
 }
 
-function acquireLock(dir: string): () => void {
+function acquireLock(dir: string, retries = 3): () => void {
   const file = path.join(dir, 'lock')
   try {
     const fd = fs.openSync(file, 'wx')
     fs.writeFileSync(fd, String(process.pid))
+    let released = false
     return () => {
-      fs.closeSync(fd)
-      fs.rmSync(file, { force: true })
+      if (released) return
+      released = true
+      try {
+        fs.closeSync(fd)
+      } finally {
+        fs.rmSync(file, { force: true })
+      }
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== 'EEXIST') throw error
-    const pid = Number(fs.readFileSync(file, 'utf8'))
-    if (Number.isInteger(pid) && pid > 0 && !alive(pid)) {
+    let raw = ''
+    try {
+      raw = fs.readFileSync(file, 'utf8')
+    } catch (readError) {
+      if ((readError as NodeJS.ErrnoException).code === 'ENOENT' && retries > 0) {
+        return acquireLock(dir, retries - 1)
+      }
+      throw readError
+    }
+    const pid = Number(raw)
+    if (retries > 0 && Number.isInteger(pid) && pid > 0 && !alive(pid)) {
       fs.rmSync(file, { force: true })
-      return acquireLock(dir)
+      return acquireLock(dir, retries - 1)
     }
     throw new UserError('locked', 'state directory is already open by another super-bot process')
   }
@@ -262,7 +294,7 @@ function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
 }

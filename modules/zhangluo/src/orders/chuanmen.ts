@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { sanitizedChildEnv } from '../child-env.js'
 import { UserError } from '../core/errors.js'
 
 const backendNames = ['rex', 'hc', 'herdr'] as const
@@ -41,9 +42,7 @@ export function chuanmenCli(bin: string): Chuanmen {
   async function invoke(target: string, operation: string, args: string[], expect?: Destination): Promise<Destination & Record<string, unknown>> {
     let stdout: string
     try {
-      const env = { ...process.env }
-      delete env.FEATHERFAN_BRIDGE_TOKEN
-      delete env.SUPERBOT_TOKEN
+      const env = sanitizedChildEnv()
       const pin = expect ? ['--expect-backend', expect.backend, '--expect-pane', expect.pane_id] : []
       const output = await run(bin, [operation, target, ...args, ...pin], {
         encoding: 'utf8',

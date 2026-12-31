@@ -47,8 +47,16 @@ def rex(*args, stdin=None):
     binary = shutil.which(os.environ.get("REX_BIN_PATH") or "rex")
     if not binary:
         raise ValueError("Rex CLI is not installed")
-    return subprocess.run([binary, "--autostart=false", *args], input=stdin, encoding="utf-8",
-                          capture_output=True, errors="replace", timeout=15, check=True).stdout
+    return subprocess.run(
+        [binary, "--autostart=false", *args],
+        input=stdin,
+        stdin=subprocess.DEVNULL if stdin is None else None,
+        encoding="utf-8",
+        capture_output=True,
+        errors="replace",
+        timeout=15,
+        check=True,
+    ).stdout
 
 
 def listed_ids(pattern, *args):
@@ -216,13 +224,18 @@ def launch_binary(agent):
     return os.path.abspath(agent_bin)
 
 
-def create_pane(session, window, anchor, directory, agent):
+def validate_create_pane(session, window, anchor, directory, agent):
     scoped = scope(session, window)
     if not BLOCK.fullmatch(anchor or ""):
         raise ValueError("--create-pane requires an exact --anchor block ID")
     if directory is None or not directory.is_absolute() or not directory.is_dir():
         raise ValueError("--create-pane requires an existing absolute --cwd")
     agent_bin = launch_binary(agent)
+    return scoped, agent_bin
+
+
+def create_pane(session, window, anchor, directory, agent):
+    scoped, agent_bin = validate_create_pane(session, window, anchor, directory, agent)
     before = set(list_panes(session, window))
     if anchor not in before:
         raise ValueError("anchor is not in the authorized window")
